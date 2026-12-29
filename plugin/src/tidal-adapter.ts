@@ -314,12 +314,19 @@ export class TidalAdapter {
         const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
         const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
 
-        console.log("[PassTheAux Bridge] removeTrack", {
+        const reduxRec = asRecord(redux);
+        const store = asRecord(reduxRec.store);
+        const getState = getFn(store, "getState");
+        const state = getState ? asRecord(getState()) : {};
+        const actions = asRecord(reduxRec.actions);
+
+        console.log("[PassTheAux Bridge] removeTrack debug", {
             targetId,
-            keys: Object.keys(playQueue),
-            currentIndex: playQueue.currentIndex,
-            sampleElement: elements && elements.length > 0 ? elements[0] : null,
-            elementsLen: elements ? elements.length : null
+            playStateKeys: Object.getOwnPropertyNames(PlayState),
+            reduxKeys: Object.keys(reduxRec),
+            playQueueActions: Object.keys(actions).filter((k) => k.toLowerCase().includes("queue")),
+            stateKeys: Object.keys(state),
+            reduxPlayQueue: state.playQueue ?? null
         });
 
         if (!elements || !updatePlayQueue) {
