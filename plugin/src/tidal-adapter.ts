@@ -20,12 +20,52 @@ function parseTrackId(raw: string): number | string {
     return /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
 }
 
+function readDurationMs(item: unknown, tidalItem: DynamicRecord): number {
+    const rec = asRecord(item);
+    const playbackContext = asRecord(asRecord(PlayState).playbackContext);
+    const rawDuration = tidalItem.duration ?? rec.duration ?? playbackContext.actualDuration;
+    return typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
+        ? Math.round(rawDuration * 1000)
+        : 0;
+}
+
 async function resolveTrack(item: unknown): Promise<Track | null> {
     const rec = asRecord(item);
     const id = rec.id;
     if (id === undefined || id === null) return null;
 
-    const tidalItem = asRecord(rec.tidalItem);
+    // Hydrate partial MediaItem objects (common for custom-queued tracks)
+    const fetchFn = getFn(item, "fetchTidalMediaItem");
+    if (fetchFn) {
+        try {
+            await fetchFn();
+        } catch {
+            // Continue with whatever metadata is already available
+        }
+    }
+
+    let resolvedItem: unknown = item;
+    let tidalItem = asRecord(asRecord(resolvedItem).tidalItem);
+
+    if (!tidalItem.title || !tidalItem.duration) {
+        const fromId = getFn(MediaItem, "fromId");
+        if (fromId) {
+            try {
+                const fresh = await fromId(id);
+                if (fresh) {
+                    const freshFetch = getFn(fresh, "fetchTidalMediaItem");
+                    if (freshFetch) {
+                        await freshFetch();
+                    }
+                    resolvedItem = fresh;
+                    tidalItem = asRecord(asRecord(fresh).tidalItem);
+                }
+            } catch {
+                // Keep original item
+            }
+        }
+    }
+
     const rawTitle =
         typeof tidalItem.title === "string" && tidalItem.title.trim().length > 0
             ? tidalItem.title.trim()
@@ -41,7 +81,7 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
             : rawTitle
         : "Unknown Title";
 
-    const titleFn = getFn(item, "title");
+    const titleFn = getFn(resolvedItem, "title");
     if (titleFn) {
         try {
             const resolved = await titleFn();
@@ -54,7 +94,7 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
     }
 
     let artist = "Unknown Artist";
-    const artistsFn = getFn(item, "artists");
+    const artistsFn = getFn(resolvedItem, "artists");
     if (artistsFn) {
         try {
             const artistPromises = (await artistsFn()) as unknown[];
@@ -76,7 +116,7 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
     const album = typeof albumObj.title === "string" ? albumObj.title : null;
 
     let coverUrl: string | null = null;
-    const coverFn = getFn(item, "coverUrl");
+    const coverFn = getFn(resolvedItem, "coverUrl");
     if (coverFn) {
         try {
             const url = await coverFn({ res: "640" });
@@ -103,12 +143,7 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
         }
     }
 
-    const playbackContext = asRecord(asRecord(PlayState).playbackContext);
-    const rawDuration = tidalItem.duration ?? rec.duration ?? playbackContext.actualDuration;
-    const durationMs =
-        typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
-            ? Math.round(rawDuration * 1000)
-            : 0;
+    const durationMs = readDurationMs(resolvedItem, tidalItem);
 
     return {
         trackId: String(id),
@@ -145,6 +180,20 @@ export class TidalAdapter {
 
         PlayState.onState(unloads, (state: unknown) => {
             this.isPlaying = state === "PLAYING";
+
+            // Backfill duration if Tidal hadn't populated actualDuration during transition
+            if (this.currentTrack && this.currentTrack.durationMs === 0) {
+                const playbackContext = asRecord(asRecord(PlayState).playbackContext);
+                const actualDuration = playbackContext.actualDuration;
+                if (typeof actualDuration === "number" && Number.isFinite(actualDuration) && actualDuration > 0) {
+                    this.currentTrack = {
+                        ...this.currentTrack,
+                        durationMs: Math.round(actualDuration * 1000)
+                    };
+                    callbacks.onNowPlaying(this.getNowPlaying());
+                }
+            }
+
             callbacks.onPlaybackState({
                 isPlaying: this.isPlaying,
                 progressMs: this.readProgressMs(),
@@ -259,35 +308,43 @@ export class TidalAdapter {
     }
 
     public removeTrack(trackId: string): boolean {
-    const targetId = String(trackId).trim();
-    const playStateRec = asRecord(PlayState);
-    const playQueue = asRecord(playStateRec.playQueue);
-    const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
-    const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
+        const targetId = String(trackId).trim();
+        const playStateRec = asRecord(PlayState);
+        const playQueue = asRecord(playStateRec.playQueue);
+        const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
+        const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
 
-    if (!elements || !updatePlayQueue) {
-        throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
-    }
+        console.log("[PassTheAux Bridge] removeTrack", {
+            targetId,
+            keys: Object.keys(playQueue),
+            currentIndex: playQueue.currentIndex,
+            sampleElement: elements && elements.length > 0 ? elements[0] : null,
+            elementsLen: elements ? elements.length : null
+        });
 
-    const currentIndex = typeof playQueue.currentIndex === "number" ? playQueue.currentIndex : -1;
-    let removeIdx = -1;
-
-    // Only match upcoming items after the currently playing track
-    for (let i = currentIndex + 1; i < elements.length; i += 1) {
-        const el = asRecord(elements[i]);
-        const mediaItemId = el.mediaItemId ?? asRecord(el.mediaItem).id ?? el.id;
-        if (mediaItemId !== undefined && mediaItemId !== null && String(mediaItemId) === targetId) {
-            removeIdx = i;
-            break;
+        if (!elements || !updatePlayQueue) {
+            throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
         }
-    }
 
-    if (removeIdx === -1) {
-        return false;
-    }
+        const currentIndex = typeof playQueue.currentIndex === "number" ? playQueue.currentIndex : -1;
+        let removeIdx = -1;
 
-    const nextElements = elements.filter((_, idx) => idx !== removeIdx);
-    updatePlayQueue({ elements: nextElements });
-    return true;    
+        // Only match upcoming items after the currently playing track
+        for (let i = currentIndex + 1; i < elements.length; i += 1) {
+            const el = asRecord(elements[i]);
+            const mediaItemId = el.mediaItemId ?? asRecord(el.mediaItem).id ?? el.id;
+            if (mediaItemId !== undefined && mediaItemId !== null && String(mediaItemId) === targetId) {
+                removeIdx = i;
+                break;
+            }
+        }
+
+        if (removeIdx === -1) {
+            return false;
+        }
+
+        const nextElements = elements.filter((_, idx) => idx !== removeIdx);
+        updatePlayQueue({ elements: nextElements });
+        return true;
     }
 }
