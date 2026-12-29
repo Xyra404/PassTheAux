@@ -94,5 +94,4 @@ export function getBridgeConfig(): BridgeConfig {
     return { ...currentConfig };
 }
 
-// TODO (verify in luna.d.ts): export a Settings component using LunaSettings,
-// LunaTextSetting, and LunaSwitchSetting once you confirm their exact import path & props.
+export { Settings } from "./Settings";
