@@ -42,6 +42,27 @@ const client = new BridgeWsClient(currentConfig, {
                 }
                 break;
 
+                case "cmd_queue_remove":
+                    try {
+                        const removed = adapter.removeTrack(msg.trackId);
+                        client.send({
+                            type: "ack",
+                            action: "cmd_queue_remove",
+                            queueItemId: msg.queueItemId,
+                            ok: removed,
+                            error: removed ? undefined : "Track not found in upcoming Tidal queue"
+                        });
+                } catch (err) {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_queue_remove",
+                        queueItemId: msg.queueItemId,
+                        ok: false,
+                        error: String(err)
+                    });
+                }
+                break;
+
             case "cmd_skip":
                 adapter.skip();
                 break;

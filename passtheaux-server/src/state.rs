@@ -301,13 +301,31 @@ impl AppState {
 
     pub async fn remove_track(&self, queue_item_id: &str) {
         let mut store = self.store.write().await;
-        let before = store.queue.len();
-        store
+        let Some(pos) = store
             .queue
-            .retain(|t| t.queue_item_id.as_deref() != Some(queue_item_id));
-        if store.queue.len() != before {
-            Self::broadcast_locked(&mut store);
+            .iter()
+            .position(|t| t.queue_item_id.as_deref() == Some(queue_item_id))
+        else {
+            return;
+        };
+
+        let removed = store.queue.remove(pos);
+        let cmd = ServerMessage::CmdQueueRemove {
+            track_id: removed.track_id,
+            queue_item_id: queue_item_id.to_string(),
         }
+        .to_json();
+
+        let bridge_alive = store
+            .bridge
+            .as_ref()
+            .is_some_and(|(_, tx)| tx.send(WsOut::Text(cmd)).is_ok());
+
+        if store.bridge.is_some() && !bridge_alive {
+            store.bridge = None;
+        }
+
+        Self::broadcast_locked(&mut store);
     }
 
     pub async fn clear_queue(&self) {

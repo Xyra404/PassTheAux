@@ -25,42 +25,88 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
     const id = rec.id;
     if (id === undefined || id === null) return null;
 
-    // Confirmed pattern from TidaLuna docs: await item.title(), await item.artists() -> a?.name.
+    const tidalItem = asRecord(rec.tidalItem);
+    const rawTitle =
+        typeof tidalItem.title === "string" && tidalItem.title.trim().length > 0
+            ? tidalItem.title.trim()
+            : null;
+    const rawVersion =
+        typeof tidalItem.version === "string" && tidalItem.version.trim().length > 0
+            ? tidalItem.version.trim()
+            : null;
+
+    let title = rawTitle
+        ? rawVersion && !rawTitle.toLowerCase().includes(rawVersion.toLowerCase())
+            ? `${rawTitle} (${rawVersion})`
+            : rawTitle
+        : "Unknown Title";
+
     const titleFn = getFn(item, "title");
-    const title = titleFn ? String((await titleFn()) ?? "Unknown Title") : "Unknown Title";
+    if (titleFn) {
+        try {
+            const resolved = await titleFn();
+            if (typeof resolved === "string" && resolved.trim().length > 0) {
+                title = resolved.trim();
+            }
+        } catch {
+            // Keep tidalItem.title fallback
+        }
+    }
 
     let artist = "Unknown Artist";
     const artistsFn = getFn(item, "artists");
     if (artistsFn) {
-        const artistPromises = (await artistsFn()) as unknown[];
-        if (Array.isArray(artistPromises)) {
-            const resolved = await Promise.all(artistPromises);
-            const names = resolved
-                .map((a) => asRecord(a).name)
-                .filter((name): name is string => typeof name === "string" && name.length > 0);
-            if (names.length > 0) {
-                artist = names.join(", ");
+        try {
+            const artistPromises = (await artistsFn()) as unknown[];
+            if (Array.isArray(artistPromises)) {
+                const resolved = await Promise.all(artistPromises);
+                const names = resolved
+                    .map((a) => asRecord(a).name)
+                    .filter((name): name is string => typeof name === "string" && name.length > 0);
+                if (names.length > 0) {
+                    artist = names.join(", ");
+                }
+            }
+        } catch {
+            // Keep default artist
+        }
+    }
+
+    const albumObj = asRecord(tidalItem.album);
+    const album = typeof albumObj.title === "string" ? albumObj.title : null;
+
+    let coverUrl: string | null = null;
+    const coverFn = getFn(item, "coverUrl");
+    if (coverFn) {
+        try {
+            const url = await coverFn({ res: "640" });
+            if (typeof url === "string" && url.length > 0) {
+                coverUrl = url;
+            }
+        } catch {
+            // Fall through to ContentBase fallback
+        }
+    }
+
+    if (!coverUrl) {
+        const getAlbumCoverUrl = getFn(ContentBase, "getAlbumCoverUrl");
+        if (getAlbumCoverUrl && tidalItem.album) {
+            const url = getAlbumCoverUrl(tidalItem.album, { res: "640", type: "image" });
+            if (typeof url === "string" && url.length > 0) {
+                coverUrl = url;
+            }
+        } else if (typeof albumObj.cover === "string" && albumObj.cover.length > 0) {
+            const formatCoverUrl = getFn(ContentBase, "formatCoverUrl");
+            if (formatCoverUrl) {
+                coverUrl = String(formatCoverUrl(albumObj.cover, { res: "640", type: "image" }));
             }
         }
     }
 
-    // TODO (verify in luna.d.ts): confirm album title, cover id, and duration units on MediaItem.
-    const tidalItem = asRecord(rec.tidalItem);
-    const albumObj = asRecord(tidalItem.album);
-    const album = typeof albumObj.title === "string" ? albumObj.title : null;
-
-    const rawCover = albumObj.cover;
-    let coverUrl: string | null = null;
-    if (typeof rawCover === "string" && rawCover.length > 0) {
-        const formatCoverUrl = getFn(ContentBase, "formatCoverUrl");
-        coverUrl = formatCoverUrl
-            ? String(formatCoverUrl(rawCover, { res: "640" }))
-            : null;
-    }
-
-    const rawDuration = tidalItem.duration ?? rec.duration;
+    const playbackContext = asRecord(asRecord(PlayState).playbackContext);
+    const rawDuration = tidalItem.duration ?? rec.duration ?? playbackContext.actualDuration;
     const durationMs =
-        typeof rawDuration === "number" && Number.isFinite(rawDuration)
+        typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
             ? Math.round(rawDuration * 1000)
             : 0;
 
@@ -118,11 +164,17 @@ export class TidalAdapter {
     }
 
     private readProgressMs(): number {
-        // TODO (verify in luna.d.ts): confirm exact PlayState playback-position property (seconds vs ms).
         const playStateRec = asRecord(PlayState);
-        const rawTime = playStateRec.playTime;
+        const rawTime =
+            typeof playStateRec.currentTime === "number" && Number.isFinite(playStateRec.currentTime)
+                ? playStateRec.currentTime
+                : playStateRec.playTime;
+
         if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
-            this.progressMs = Math.max(0, Math.round(rawTime * 1000));
+            const ms = Math.max(0, Math.round(rawTime * 1000));
+            if (ms > 0 || this.progressMs === 0) {
+                this.progressMs = ms;
+            }
         }
         return this.progressMs;
     }
@@ -130,9 +182,6 @@ export class TidalAdapter {
     public async enqueueTrack(trackId: string): Promise<void> {
         const parsedId = parseTrackId(trackId);
 
-        // TODO (verify in luna.d.ts): confirm the exact append-to-end-of-queue action in TidaLuna / Tidalfast.
-        // PlayState.play(id) is documented to call playNext(id) + next(), so check redux.playQueue
-        // or PlayState for an append-to-end helper first before falling back to playNext.
         const playLast = getFn(PlayState, "playLast") ?? getFn(PlayState, "addToQueue");
         if (playLast) {
             await playLast(parsedId);
@@ -158,13 +207,28 @@ export class TidalAdapter {
     }
 
     public skip(): void {
-        // TODO (verify in luna.d.ts): confirm PlayState.next() signature in Tidalfast.
         const nextFn = getFn(PlayState, "next");
         if (nextFn) {
             nextFn();
             return;
         }
-        throw new Error("PlayState.next() not found in this runtime.");
+
+        const actions = asRecord(asRecord(redux).actions);
+        const nextAction =
+            getFn(actions, "playQueue/MOVE_NEXT") ?? getFn(actions, "playbackControls/SKIP_FORWARD");
+        if (nextAction) {
+            nextAction();
+            return;
+        }
+
+        const playQueue = asRecord(asRecord(PlayState).playQueue);
+        const moveTo = getFn(PlayState, "moveTo");
+        if (moveTo && typeof playQueue.currentIndex === "number") {
+            moveTo(playQueue.currentIndex + 1);
+            return;
+        }
+
+        throw new Error("No skip/next action found in this runtime.");
     }
 
     public pause(): void {
@@ -173,7 +237,6 @@ export class TidalAdapter {
             pauseFn();
             return;
         }
-        // Confirmed action name from TidaLuna docs: "playbackControls/PAUSE".
         const actions = asRecord(asRecord(redux).actions);
         const pauseAction = getFn(actions, "playbackControls/PAUSE");
         if (pauseAction) {
@@ -193,5 +256,38 @@ export class TidalAdapter {
         } else {
             this.resume();
         }
+    }
+
+    public removeTrack(trackId: string): boolean {
+    const targetId = String(trackId).trim();
+    const playStateRec = asRecord(PlayState);
+    const playQueue = asRecord(playStateRec.playQueue);
+    const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
+    const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
+
+    if (!elements || !updatePlayQueue) {
+        throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
+    }
+
+    const currentIndex = typeof playQueue.currentIndex === "number" ? playQueue.currentIndex : -1;
+    let removeIdx = -1;
+
+    // Only match upcoming items after the currently playing track
+    for (let i = currentIndex + 1; i < elements.length; i += 1) {
+        const el = asRecord(elements[i]);
+        const mediaItemId = el.mediaItemId ?? asRecord(el.mediaItem).id ?? el.id;
+        if (mediaItemId !== undefined && mediaItemId !== null && String(mediaItemId) === targetId) {
+            removeIdx = i;
+            break;
+        }
+    }
+
+    if (removeIdx === -1) {
+        return false;
+    }
+
+    const nextElements = elements.filter((_, idx) => idx !== removeIdx);
+    updatePlayQueue({ elements: nextElements });
+    return true;    
     }
 }
