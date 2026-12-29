@@ -1,6 +1,7 @@
 services:
     passtheaux-server:
-        build: .
+        image: ghcr.io/xyra404/passtheaux-server:latest
+        # build: .
         container_name: passtheaux-server
         restart: unless-stopped
         env_file:
