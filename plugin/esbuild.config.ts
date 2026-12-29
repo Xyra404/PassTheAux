@@ -1,5 +1,7 @@
 import esbuild from "esbuild";
 
+declare const process: { argv: string[] };
+
 const watch = process.argv.includes("--watch");
 
 const options: esbuild.BuildOptions = {
@@ -11,7 +13,8 @@ const options: esbuild.BuildOptions = {
     outfile: "dist/index.mjs",
     sourcemap: true,
     minify: !watch,
-    external: ["@luna/*"]
+    jsx: "automatic",
+    external: ["@luna/*", "react", "react/jsx-runtime"]
 };
 
 if (watch) {
