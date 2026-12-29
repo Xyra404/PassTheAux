@@ -1,0 +1,23 @@
+[package]
+name = "passtheaux"
+version = "0.1.0"
+description = "PassTheAux Desktop Client"
+edition = "2021"
+
+[lib]
+name = "passtheaux_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2" # keep only if already present in your default Cargo.toml
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+futures-util = "0.3"
+url = "2"

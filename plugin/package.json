@@ -1,0 +1,21 @@
+{
+    "name": "passtheaux-bridge",
+    "version": "0.1.0",
+    "description": "PassTheAux WebSocket bridge plugin for TidaLuna / Tidalfast",
+    "type": "module",
+    "main": "./dist/index.mjs",
+    "scripts": {
+        "build": "tsx ./esbuild.config.ts",
+        "watch": "tsx ./esbuild.config.ts --watch",
+        "typecheck": "tsc --noEmit"
+    },
+    "devDependencies": {
+        "esbuild": "^0.28.2",
+        "luna": "github:Inrixia/TidaLuna",
+        "tsx": "^4.23.15",
+        "typescript": "^5.9.0"
+    },
+    "allowScripts": {
+        "esbuild@0.28.2": true
+    }
+}
