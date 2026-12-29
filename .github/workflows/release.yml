@@ -396,8 +396,8 @@ jobs:
                   tags: |
                       ${{ steps.image.outputs.name }}:latest
                       ${{ steps.image.outputs.name }}:${{ needs.prepare.outputs.tag }}
-                  cache-from: type=gha
-                  cache-to: type=gha,mode=max
+                  cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+                  cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
 
     build-tauri:
         name: Build Tauri host (${{ matrix.platform }})
