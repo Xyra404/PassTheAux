@@ -1,4 +1,6 @@
 <script lang="ts">
+    import Icons from "$lib/components/Icons.svelte";
+    import LyricsPanel from "$lib/components/LyricsPanel.svelte";
     import UpdateBanner from "$lib/components/UpdateBanner.svelte";
     import { getCurrentWindow } from "@tauri-apps/api/window";
     import QRCode from "qrcode";
@@ -13,6 +15,8 @@
         sendHostCommand
     } from "$lib/client";
     import type { AppConfig, ClientSnapshot, HostCommand } from "$lib/types";
+
+    const LYRICS_PREF_KEY = "passtheaux.showLyrics";
 
     const emptyConfig = (): AppConfig => ({
         serverUrl: "",
@@ -39,6 +43,8 @@
     let draftConfig = $state<AppConfig>(emptyConfig());
     let snapshot = $state<ClientSnapshot>(emptySnapshot());
     let settingsOpen = $state(false);
+    let qrModalOpen = $state(false);
+    let showLyrics = $state(true);
     let showToken = $state(false);
     let isFullscreen = $state(false);
     let qrDataUrl = $state("");
@@ -52,6 +58,7 @@
     );
     const activeError = $derived(uiError ?? snapshot.lastError ?? null);
     const nowPlaying = $derived(snapshot.room.nowPlaying);
+    const inRoom = $derived(Boolean((isConnected || isConnecting) && snapshot.room.roomCode));
 
     const effectiveJoinUrl = $derived.by(() => {
         const code = snapshot.room.roomCode;
@@ -64,13 +71,28 @@
         if (snapshot.room.joinUrl) {
             return snapshot.room.joinUrl;
         }
-        const serverBase = config.serverUrl
-            .trim()
-            .replace(/\/+$/, "")
-            .replace(/^wss:\/\//i, "https://")
-            .replace(/^ws:\/\//i, "http://");
-        return serverBase ? `${serverBase}/join?room=${encodeURIComponent(code)}` : "";
+        const rawServer = config.serverUrl.trim();
+        if (!rawServer) return "";
+        try {
+            const parsed = new URL(rawServer);
+            const protocol =
+                parsed.protocol === "wss:"
+                    ? "https:"
+                    : parsed.protocol === "ws:"
+                      ? "http:"
+                      : parsed.protocol;
+            return `${protocol}//${parsed.host}/join?room=${encodeURIComponent(code)}`;
+        } catch {
+            const serverBase = rawServer
+                .replace(/\/ws(\?.*)?$/i, "")
+                .replace(/\/+$/, "")
+                .replace(/^wss:\/\//i, "https://")
+                .replace(/^ws:\/\//i, "http://");
+            return `${serverBase}/join?room=${encodeURIComponent(code)}`;
+        }
     });
+
+    const displayJoinUrl = $derived(effectiveJoinUrl.replace(/^https?:\/\//i, ""));
 
     const progressPercent = $derived.by(() => {
         const dur = nowPlaying?.track.durationMs ?? 0;
@@ -85,6 +107,10 @@
         if (s.kind === "reconnecting") return `Reconnecting (#${s.attempt})`;
         return "Disconnected";
     });
+
+    const ambientBgValue = $derived(
+        nowPlaying?.track.coverUrl ? `url(${JSON.stringify(nowPlaying.track.coverUrl)})` : ""
+    );
 
     $effect(() => {
         const url = effectiveJoinUrl;
@@ -110,6 +136,7 @@
             })
             .catch((err) => {
                 if (!cancelled) {
+                    qrDataUrl = "";
                     uiError = `QR generation failed: ${String(err)}`;
                 }
             });
@@ -129,7 +156,7 @@
         const trackId = playbackTrackId;
         const isPlaying = playbackIsPlaying;
         const anchorProgress = playbackProgressMs;
-        const _updatedAt = playbackUpdatedAtMs;
+        const updatedAtMs = playbackUpdatedAtMs;
         const duration = playbackDurationMs;
 
         if (!trackId) {
@@ -138,7 +165,12 @@
         }
 
         // Only re-anchor when actual playback state changes, not on queue-only StateSyncs.
-        const anchorLocal = Date.now();
+        const now = Date.now();
+        const isValidEpochMs =
+            Number.isFinite(updatedAtMs) &&
+            updatedAtMs > 1_000_000_000_000 &&
+            updatedAtMs <= now + 60_000;
+        const anchorLocal = isValidEpochMs ? Math.min(updatedAtMs, now) : now;
 
         const update = () => {
             const elapsed = isPlaying ? Math.max(0, Date.now() - anchorLocal) : 0;
@@ -160,6 +192,15 @@
         const minutes = Math.floor(totalSeconds / 60);
         const seconds = totalSeconds % 60;
         return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+    }
+
+    function toggleLyrics() {
+        showLyrics = !showLyrics;
+        try {
+            localStorage.setItem(LYRICS_PREF_KEY, String(showLyrics));
+        } catch {
+            // Ignore storage errors
+        }
     }
 
     function openSettings() {
@@ -234,6 +275,15 @@
     }
 
     onMount(() => {
+        try {
+            const stored = localStorage.getItem(LYRICS_PREF_KEY);
+            if (stored === "false") {
+                showLyrics = false;
+            }
+        } catch {
+            // Ignore storage errors
+        }
+
         let unlisten: (() => void) | undefined;
         let disposed = false;
 
@@ -272,8 +322,12 @@
             if (e.key === "F11") {
                 e.preventDefault();
                 void toggleFullscreen();
-            } else if (e.key === "Escape" && settingsOpen) {
-                settingsOpen = false;
+            } else if (e.key === "Escape") {
+                if (qrModalOpen) {
+                    qrModalOpen = false;
+                } else if (settingsOpen) {
+                    settingsOpen = false;
+                }
             }
         };
 
@@ -290,12 +344,10 @@
 <UpdateBanner />
 
 <div class="app-shell">
-    {#if nowPlaying?.track.coverUrl}
-        <div
-            class="ambient-bg"
-            style:background-image={`url("${nowPlaying.track.coverUrl}")`}
-        ></div>
+    {#if ambientBgValue}
+        <div class="ambient-bg" style:background-image={ambientBgValue}></div>
     {/if}
+    <div class="ambient-scrim"></div>
 
     <header class="topbar">
         <div class="brand-group">
@@ -318,7 +370,7 @@
             {#if isConnected}
                 <span class={["pill", { ok: snapshot.room.bridgeConnected }]}>
                     <span class="dot"></span>
-                    {snapshot.room.bridgeConnected ? "Tidalfast Linked" : "Tidalfast Offline"}
+                    {snapshot.room.bridgeConnected ? "Tidaluna Plugin Linked" : "Tidaluna Plugin Offline"}
                 </span>
             {/if}
 
@@ -331,33 +383,67 @@
         </div>
 
         <div class="top-actions">
-            {#if isConnected && snapshot.room.roomCode}
+            {#if inRoom}
                 <button
-                    class={["btn subtle", { "active-warn": snapshot.room.locked }]}
-                    onclick={() => dispatch({ type: "set_locked", locked: !snapshot.room.locked })}
+                    type="button"
+                    class={["nav-pill", { active: showLyrics }]}
+                    onclick={toggleLyrics}
+                    title="Toggle synced lyrics"
                 >
-                    {snapshot.room.locked ? "Queue Locked" : "Lock Queue"}
+                    <Icons name="lyrics" size={14} />
+                    <span>Lyrics</span>
                 </button>
-                <button class="btn danger-soft" onclick={() => dispatch({ type: "end_room" })}>
-                    End Room
+
+                <button
+                    type="button"
+                    class={["nav-pill", { "warn-active": snapshot.room.locked }]}
+                    onclick={() => dispatch({ type: "set_locked", locked: !snapshot.room.locked })}
+                    title={snapshot.room.locked ? "Unlock Queue" : "Lock Queue"}
+                >
+                    <Icons name={snapshot.room.locked ? "lock" : "unlock"} size={14} />
+                    <span>{snapshot.room.locked ? "Locked" : "Lock Queue"}</span>
+                </button>
+
+                <button
+                    type="button"
+                    class="nav-pill danger"
+                    onclick={() => dispatch({ type: "end_room" })}
+                    title="End Room"
+                >
+                    <Icons name="power" size={14} />
+                    <span>End Room</span>
                 </button>
             {/if}
 
-            <button class="btn subtle" onclick={toggleFullscreen} title="Toggle Fullscreen (F11)">
-                {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+            <button
+                type="button"
+                class="icon-btn"
+                onclick={toggleFullscreen}
+                title={isFullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)"}
+                aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+            >
+                <Icons name={isFullscreen ? "compress" : "expand"} size={17} />
             </button>
-            <button class="btn subtle" onclick={openSettings}>Settings</button>
+            <button
+                type="button"
+                class="icon-btn"
+                onclick={openSettings}
+                title="Settings"
+                aria-label="Settings"
+            >
+                <Icons name="settings" size={17} />
+            </button>
         </div>
     </header>
 
     {#if activeError && snapshot.status.kind !== "disconnected"}
         <div class="error-banner">
             <span>{activeError}</span>
-            <button class="link-btn" onclick={() => (uiError = null)}>Dismiss</button>
+            <button type="button" class="link-btn" onclick={() => (uiError = null)}>Dismiss</button>
         </div>
     {/if}
 
-    <main class="stage">
+    <main class={["stage", { "in-room": inRoom }]}>
         {#if !isConnected && !isConnecting}
             <section class="center-card">
                 <h1>Connect to Server</h1>
@@ -370,7 +456,7 @@
                         <span>Server URL</span>
                         <input
                             type="url"
-                            placeholder="https://aux.yourdomain.com"
+                            placeholder="wss://aux.yourdomain.com/ws?role=host"
                             bind:value={draftConfig.serverUrl}
                             required
                         />
@@ -398,7 +484,7 @@
                         <span>Public Join Base URL (optional override)</span>
                         <input
                             type="url"
-                            placeholder="Defaults to Server URL"
+                            placeholder="https://aux.yourdomain.com"
                             bind:value={draftConfig.publicJoinBaseUrl}
                         />
                     </label>
@@ -429,6 +515,7 @@
                 </p>
 
                 <button
+                    type="button"
                     class="btn primary large"
                     disabled={!isConnected}
                     onclick={() => dispatch({ type: "start_room" })}
@@ -438,93 +525,69 @@
 
                 {#if isConnected && !snapshot.room.bridgeConnected}
                     <p class="hint">
-                        Tidalfast bridge plugin is not connected yet — you can still start the room now.
+                        The Tidaluna bridge plugin is not connected yet — you can still start the room now.
                     </p>
                 {/if}
             </section>
         {:else}
-            <div class="tv-grid">
-                <section class="now-playing">
-                    <div class="cover-frame">
-                        {#if nowPlaying?.track.coverUrl}
-                            <img src={nowPlaying.track.coverUrl} alt={nowPlaying.track.title} />
-                        {:else}
-                            <div class="cover-placeholder">
-                                <span>♪</span>
-                            </div>
-                        {/if}
-                    </div>
-
-                    <div class="track-meta">
-                        {#if nowPlaying}
-                            <h1 class="track-title">{nowPlaying.track.title}</h1>
-                            <p class="track-artist">
-                                {nowPlaying.track.artist}
-                                {#if nowPlaying.track.album}
-                                    <span class="sep">•</span>
-                                    {nowPlaying.track.album}
-                                {/if}
-                            </p>
-                            {#if nowPlaying.track.addedBy}
-                                <span class="contributor">Added by {nowPlaying.track.addedBy}</span>
+            <div class="room-grid">
+                <section class={["main-stage", { "lyrics-on": showLyrics, "lyrics-off": !showLyrics }]}>
+                    <div class="cover-column">
+                        <div class="cover-frame">
+                            {#if nowPlaying?.track.coverUrl}
+                                <img src={nowPlaying.track.coverUrl} alt={nowPlaying.track.title} />
+                            {:else}
+                                <div class="cover-placeholder">
+                                    <Icons name="music" size={showLyrics ? 52 : 76} />
+                                </div>
                             {/if}
+                        </div>
 
-                            <div class="progress-wrap">
-                                <div class="progress-track">
-                                    <div
-                                        class="progress-fill"
-                                        style:width={`${progressPercent}%`}
-                                    ></div>
-                                </div>
-                                <div class="time-row">
-                                    <span>{formatMs(displayProgressMs)}</span>
-                                    <span>{formatMs(nowPlaying.track.durationMs)}</span>
-                                </div>
-                            </div>
-                        {:else}
-                            <h1 class="track-title muted">Nothing Playing</h1>
-                            <p class="track-artist">
-                                Scan the QR code to add the first track to the queue.
-                            </p>
+                        {#if showLyrics && nowPlaying?.track.addedBy}
+                            <span class="contributor">Added by {nowPlaying.track.addedBy}</span>
                         {/if}
 
-                        <div class="transport">
-                            <button class="btn subtle" onclick={() => dispatch({ type: "toggle_play" })}>
-                                {nowPlaying?.isPlaying ? "Pause" : "Play"}
-                            </button>
-                            <button class="btn subtle" onclick={() => dispatch({ type: "skip" })}>
-                                Skip
-                            </button>
-                        </div>
+                        {#if !showLyrics}
+                            <div class="hero-meta">
+                                {#if nowPlaying}
+                                    <h1 class="hero-title">{nowPlaying.track.title}</h1>
+                                    <p class="hero-artist">
+                                        {nowPlaying.track.artist}
+                                        {#if nowPlaying.track.album}
+                                            <span class="sep">•</span>
+                                            {nowPlaying.track.album}
+                                        {/if}
+                                    </p>
+                                    {#if nowPlaying.track.addedBy}
+                                        <span class="contributor">Added by {nowPlaying.track.addedBy}</span>
+                                    {/if}
+                                {:else}
+                                    <h1 class="hero-title muted">Nothing Playing</h1>
+                                    <p class="hero-artist">
+                                        Scan the QR code in the corner to add the first track.
+                                    </p>
+                                {/if}
+                            </div>
+                        {/if}
                     </div>
+
+                    {#if showLyrics}
+                        <div class="lyrics-column">
+                            <LyricsPanel
+                                track={nowPlaying?.track ?? null}
+                                progressMs={displayProgressMs}
+                            />
+                        </div>
+                    {/if}
                 </section>
 
                 <aside class="side-panel">
-                    <div class="qr-card">
-                        <div class="qr-frame">
-                            {#if qrDataUrl}
-                                <img src={qrDataUrl} alt="Scan to join room" />
-                            {/if}
-                        </div>
-
-                        <div class="qr-info">
-                            <span class="qr-label">Scan to add songs</span>
-                            <span class="room-code">{snapshot.room.roomCode}</span>
-                            <span class="join-url">{effectiveJoinUrl}</span>
-                            <button
-                                class="link-btn"
-                                onclick={() => dispatch({ type: "regenerate_code" })}
-                            >
-                                Regenerate code
-                            </button>
-                        </div>
-                    </div>
-
                     <div class="queue-card">
                         <div class="queue-head">
-                            <h2>Up Next ({snapshot.room.queue.length})</h2>
+                            <h2>Play queue</h2>
                             {#if snapshot.room.queue.length > 0}
                                 <button
+                                    type="button"
                                     class="link-btn"
                                     onclick={() => dispatch({ type: "clear_queue" })}
                                 >
@@ -533,17 +596,45 @@
                             {/if}
                         </div>
 
+                        {#if nowPlaying}
+                            <div class="queue-section-label">Now playing</div>
+                            <div class="queue-item is-current">
+                                {#if nowPlaying.track.coverUrl}
+                                    <img class="q-thumb" src={nowPlaying.track.coverUrl} alt="" />
+                                {:else}
+                                    <div class="q-thumb placeholder">
+                                        <Icons name="music" size={16} />
+                                    </div>
+                                {/if}
+                                <div class="q-meta">
+                                    <span class="q-title">{nowPlaying.track.title}</span>
+                                    <span class="q-sub">
+                                        {nowPlaying.track.artist}
+                                        {#if nowPlaying.track.addedBy}
+                                            · {nowPlaying.track.addedBy}
+                                        {/if}
+                                    </span>
+                                </div>
+                                <span class="q-dur">{formatMs(nowPlaying.track.durationMs)}</span>
+                            </div>
+                        {/if}
+
+                        <div class="queue-section-label next-label">
+                            Next up ({snapshot.room.queue.length})
+                        </div>
+
                         {#if snapshot.room.queue.length === 0}
                             <p class="queue-empty">Queue is empty — waiting for guests.</p>
                         {:else}
                             <ul class="queue-list">
                                 {#each snapshot.room.queue as track, i (track.queueItemId ?? `${track.trackId}-${i}`)}
                                     <li class="queue-item">
-                                        <span class="q-index">{i + 1}</span>
                                         {#if track.coverUrl}
                                             <img class="q-thumb" src={track.coverUrl} alt="" />
                                         {:else}
-                                            <div class="q-thumb placeholder">♪</div>
+                                            <div class="q-thumb placeholder">
+                                                <Icons name="music" size={16} />
+                                            </div>
                                         {/if}
                                         <div class="q-meta">
                                             <span class="q-title">{track.title}</span>
@@ -557,15 +648,17 @@
                                         <span class="q-dur">{formatMs(track.durationMs)}</span>
                                         {#if track.queueItemId}
                                             <button
+                                                type="button"
                                                 class="q-remove"
                                                 title="Remove from queue"
+                                                aria-label={`Remove ${track.title}`}
                                                 onclick={() =>
                                                     dispatch({
                                                         type: "remove_track",
                                                         queueItemId: track.queueItemId!
                                                     })}
                                             >
-                                                ×
+                                                <Icons name="close" size={14} />
                                             </button>
                                         {/if}
                                     </li>
@@ -573,10 +666,135 @@
                             </ul>
                         {/if}
                     </div>
+
+                    <div class="qr-card">
+                        <button
+                            type="button"
+                            class="qr-frame"
+                            onclick={() => (qrModalOpen = true)}
+                            title="Click to enlarge QR code"
+                            aria-label="Enlarge room QR code"
+                        >
+                            {#if qrDataUrl}
+                                <img src={qrDataUrl} alt="Scan to join room" />
+                            {:else}
+                                <div class="qr-placeholder">
+                                    <Icons name="qr" size={28} />
+                                </div>
+                            {/if}
+                        </button>
+
+                        <div class="qr-info">
+                            <span class="qr-label">Scan to add songs</span>
+                            <span class="room-code">{snapshot.room.roomCode}</span>
+                            <span class="join-url" title={effectiveJoinUrl}>{displayJoinUrl}</span>
+                            <button
+                                type="button"
+                                class="qr-regen"
+                                onclick={() => dispatch({ type: "regenerate_code" })}
+                            >
+                                <Icons name="refresh" size={12} />
+                                <span>Regenerate code</span>
+                            </button>
+                        </div>
+                    </div>
                 </aside>
             </div>
         {/if}
     </main>
+
+    {#if inRoom}
+        <footer class="player-bar">
+            <div class="player-left">
+                {#if nowPlaying}
+                    <div class="p-meta">
+                        <span class="p-title">{nowPlaying.track.title}</span>
+                        <span class="p-artist">
+                            {nowPlaying.track.artist}
+                            {#if nowPlaying.track.album}
+                                <span class="sep">·</span>
+                                {nowPlaying.track.album}
+                            {/if}
+                        </span>
+                    </div>
+                {:else}
+                    <div class="p-meta">
+                        <span class="p-title muted">Nothing playing</span>
+                        <span class="p-artist">Add a track via QR code</span>
+                    </div>
+                {/if}
+            </div>
+
+            <div class="player-center">
+                <div class="transport">
+                    <button
+                        type="button"
+                        class="ctrl-play"
+                        onclick={() => dispatch({ type: "toggle_play" })}
+                        aria-label={nowPlaying?.isPlaying ? "Pause" : "Play"}
+                        title={nowPlaying?.isPlaying ? "Pause" : "Play"}
+                    >
+                        <Icons name={nowPlaying?.isPlaying ? "pause" : "play"} size={18} />
+                    </button>
+                    <button
+                        type="button"
+                        class="ctrl-skip"
+                        onclick={() => dispatch({ type: "skip" })}
+                        aria-label="Skip track"
+                        title="Skip"
+                    >
+                        <Icons name="skip" size={18} />
+                    </button>
+                </div>
+
+                <div class="progress-row">
+                    <span class="time-text">{formatMs(displayProgressMs)}</span>
+                    <div class="progress-track">
+                        <div class="progress-fill" style:width={`${progressPercent}%`}></div>
+                    </div>
+                    <span class="time-text">
+                        {formatMs(nowPlaying?.track.durationMs ?? 0)}
+                    </span>
+                </div>
+            </div>
+
+            <div class="player-right"></div>
+        </footer>
+    {/if}
+
+    {#if qrModalOpen && snapshot.room.roomCode}
+        <div
+            class="modal-backdrop"
+            role="presentation"
+            onclick={(e) => {
+                if (e.target === e.currentTarget) qrModalOpen = false;
+            }}
+        >
+            <div class="modal qr-modal" role="dialog" aria-modal="true" aria-label="Join Room QR Code">
+                <div class="modal-head">
+                    <h2>Join Room</h2>
+                    <button
+                        type="button"
+                        class="q-remove"
+                        aria-label="Close"
+                        onclick={() => (qrModalOpen = false)}
+                    >
+                        <Icons name="close" size={18} />
+                    </button>
+                </div>
+
+                <div class="qr-modal-body">
+                    <div class="qr-modal-frame">
+                        {#if qrDataUrl}
+                            <img src={qrDataUrl} alt="Scan to join room" />
+                        {/if}
+                    </div>
+                    <span class="qr-modal-code">{snapshot.room.roomCode}</span>
+                    <span class="qr-modal-url">{displayJoinUrl}</span>
+                </div>
+            </div>
+        </div>
+    {/if}
 
     {#if settingsOpen}
         <div
@@ -589,7 +807,14 @@
             <div class="modal" role="dialog" aria-modal="true" aria-label="Settings">
                 <div class="modal-head">
                     <h2>Connection Settings</h2>
-                    <button class="q-remove" onclick={() => (settingsOpen = false)}>×</button>
+                    <button
+                        type="button"
+                        class="q-remove"
+                        aria-label="Close"
+                        onclick={() => (settingsOpen = false)}
+                    >
+                        <Icons name="close" size={18} />
+                    </button>
                 </div>
 
                 <form class="form" onsubmit={handleSaveAndConnect}>
@@ -597,7 +822,7 @@
                         <span>Server URL</span>
                         <input
                             type="url"
-                            placeholder="https://aux.yourdomain.com"
+                            placeholder="wss://aux.yourdomain.com/ws?role=host"
                             bind:value={draftConfig.serverUrl}
                             required
                         />
@@ -625,7 +850,7 @@
                         <span>Public Join Base URL (optional override)</span>
                         <input
                             type="url"
-                            placeholder="Defaults to Server URL"
+                            placeholder="https://aux.yourdomain.com"
                             bind:value={draftConfig.publicJoinBaseUrl}
                         />
                     </label>
@@ -673,64 +898,79 @@
         width: 100vw;
         height: 100vh;
         overflow: hidden;
-        background: radial-gradient(circle at top right, #182032, var(--bg) 55%);
+        background: radial-gradient(circle at 20% 20%, #1d222c, var(--bg) 62%);
     }
 
     .ambient-bg {
         position: absolute;
-        inset: -40px;
+        inset: -70px;
         background-size: cover;
         background-position: center;
-        filter: blur(90px) saturate(1.4);
-        opacity: 0.24;
+        filter: blur(95px) saturate(1.25) brightness(0.42);
         pointer-events: none;
-        transition: background-image 0.4s ease;
+        transform: scale(1.08);
+        transition: background-image 0.45s ease;
+    }
+
+    .ambient-scrim {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(
+            180deg,
+            rgba(8, 10, 14, 0.28) 0%,
+            rgba(8, 10, 14, 0.14) 45%,
+            rgba(8, 10, 14, 0.56) 100%
+        );
+        pointer-events: none;
     }
 
     .topbar {
         position: relative;
-        z-index: 2;
+        z-index: 3;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 16px;
-        padding: 16px 28px;
-        border-bottom: 1px solid var(--border);
-        background: rgba(11, 13, 18, 0.55);
-        backdrop-filter: blur(16px);
+        gap: 14px;
+        height: 58px;
+        padding: 0 24px;
+        flex-shrink: 0;
     }
 
     .brand-group,
     .top-actions {
         display: flex;
         align-items: center;
-        gap: 10px;
-        flex-wrap: wrap;
+        gap: 8px;
+        flex-wrap: nowrap;
+        min-width: 0;
     }
 
     .brand {
-        font-size: 1.08rem;
+        font-size: 1.02rem;
         font-weight: 700;
         letter-spacing: -0.02em;
-        margin-right: 6px;
+        margin-right: 4px;
+        white-space: nowrap;
     }
 
     .pill {
         display: inline-flex;
         align-items: center;
-        gap: 7px;
-        padding: 5px 11px;
+        gap: 6px;
+        padding: 4px 10px;
         border-radius: 999px;
-        font-size: 0.8rem;
+        font-size: 0.76rem;
         font-weight: 500;
-        background: rgba(255, 255, 255, 0.06);
-        border: 1px solid var(--border);
+        background: rgba(12, 14, 18, 0.46);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        backdrop-filter: blur(12px);
         color: var(--muted);
+        white-space: nowrap;
     }
 
     .pill .dot {
-        width: 7px;
-        height: 7px;
+        width: 6px;
+        height: 6px;
         border-radius: 50%;
         background: var(--muted);
     }
@@ -755,20 +995,76 @@
         background: var(--danger);
     }
 
+    .nav-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 13px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(12, 14, 18, 0.42);
+        backdrop-filter: blur(12px);
+        color: rgba(255, 255, 255, 0.86);
+        font-size: 0.8rem;
+        font-weight: 600;
+        white-space: nowrap;
+        transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .nav-pill:hover {
+        background: rgba(255, 255, 255, 0.14);
+        color: #ffffff;
+    }
+
+    .nav-pill.active {
+        background: #f5f6f8;
+        color: #0e1015;
+        border-color: #f5f6f8;
+    }
+
+    .nav-pill.warn-active {
+        background: rgba(251, 191, 36, 0.22);
+        color: #fef3c7;
+        border-color: rgba(251, 191, 36, 0.42);
+    }
+
+    .nav-pill.danger:hover {
+        background: rgba(248, 113, 113, 0.24);
+        color: #fecaca;
+        border-color: rgba(248, 113, 113, 0.35);
+    }
+
+    .icon-btn {
+        display: inline-grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        border-radius: 999px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.82);
+        transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .icon-btn:hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
+    }
+
     .error-banner {
         position: relative;
-        z-index: 2;
+        z-index: 3;
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 16px;
-        margin: 12px 28px 0;
-        padding: 10px 14px;
+        margin: 0 24px 10px;
+        padding: 9px 14px;
         border-radius: 10px;
-        background: rgba(248, 113, 113, 0.14);
+        background: rgba(248, 113, 113, 0.16);
         border: 1px solid rgba(248, 113, 113, 0.35);
         color: #fecaca;
-        font-size: 0.9rem;
+        font-size: 0.88rem;
     }
 
     .stage {
@@ -777,7 +1073,11 @@
         flex: 1;
         min-height: 0;
         display: flex;
-        padding: 28px;
+        padding: 20px 24px;
+    }
+
+    .stage.in-room {
+        padding: 8px 24px 12px;
     }
 
     .center-card {
@@ -785,7 +1085,7 @@
         width: min(460px, 100%);
         padding: 32px;
         border-radius: 20px;
-        background: var(--surface);
+        background: var(--surface-strong);
         border: 1px solid var(--border);
         backdrop-filter: blur(22px);
     }
@@ -901,12 +1201,6 @@
         background: rgba(248, 113, 113, 0.24);
     }
 
-    .btn.active-warn {
-        color: #fef3c7;
-        background: rgba(251, 191, 36, 0.16);
-        border-color: rgba(251, 191, 36, 0.35);
-    }
-
     .btn.wide {
         width: 100%;
         padding: 12px;
@@ -921,8 +1215,8 @@
         background: none;
         border: none;
         color: var(--accent);
-        font-size: 0.84rem;
-        font-weight: 500;
+        font-size: 0.8rem;
+        font-weight: 600;
         padding: 2px 4px;
     }
 
@@ -930,31 +1224,67 @@
         text-decoration: underline;
     }
 
-    .tv-grid {
+    /* Main Room Layout */
+    .room-grid {
         display: grid;
-        grid-template-columns: minmax(0, 1.3fr) minmax(340px, 0.9fr);
-        gap: 32px;
+        grid-template-columns: minmax(0, 1fr) clamp(320px, 27vw, 390px);
+        gap: 24px;
         width: 100%;
         min-height: 0;
     }
 
-    .now-playing {
+    .main-stage {
+        min-width: 0;
+        min-height: 0;
+        padding-top: 8px;
+    }
+
+    .main-stage.lyrics-on {
+        display: grid;
+        grid-template-columns: clamp(190px, 19vw, 260px) minmax(0, 1fr);
+        gap: clamp(24px, 3vw, 44px);
+        align-items: start;
+    }
+
+    .main-stage.lyrics-off {
+        display: flex;
+        align-items: flex-start;
+        justify-content: flex-start;
+    }
+
+    .cover-column {
         display: flex;
         flex-direction: column;
-        justify-content: center;
-        gap: 24px;
-        min-height: 0;
-        padding: 8px 12px;
+        align-items: flex-start;
+        gap: 14px;
+        min-width: 0;
+    }
+
+    .main-stage.lyrics-off .cover-column {
+        flex-direction: row;
+        align-items: flex-start;
+        gap: clamp(22px, 2.8vw, 40px);
+        width: 100%;
     }
 
     .cover-frame {
-        width: min(44vh, 420px);
+        flex-shrink: 0;
         aspect-ratio: 1;
-        border-radius: 22px;
+        border-radius: 12px;
         overflow: hidden;
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid var(--border);
-        box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55);
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+        transition: width 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .main-stage.lyrics-on .cover-frame {
+        width: clamp(190px, 19vw, 260px);
+    }
+
+    .main-stage.lyrics-off .cover-frame {
+        width: min(56vh, 460px);
+        border-radius: 16px;
     }
 
     .cover-frame img {
@@ -969,149 +1299,73 @@
         height: 100%;
         display: grid;
         place-items: center;
-        font-size: 5rem;
-        color: rgba(255, 255, 255, 0.2);
+        color: rgba(255, 255, 255, 0.25);
     }
 
-    .track-meta {
-        max-width: 680px;
-    }
-
-    .track-title {
-        font-size: clamp(1.9rem, 3.6vw, 3.2rem);
-        font-weight: 800;
-        letter-spacing: -0.03em;
-        line-height: 1.08;
-    }
-
-    .track-title.muted {
-        color: var(--muted);
-    }
-
-    .track-artist {
-        margin-top: 10px;
-        font-size: clamp(1.05rem, 1.7vw, 1.45rem);
-        color: var(--muted);
-    }
-
-    .sep {
-        margin: 0 8px;
-        opacity: 0.5;
-    }
-
-    .contributor {
-        display: inline-block;
-        margin-top: 14px;
-        padding: 5px 12px;
-        border-radius: 999px;
-        font-size: 0.85rem;
-        font-weight: 600;
-        background: var(--accent-soft);
-        color: var(--accent);
-    }
-
-    .progress-wrap {
-        margin-top: 22px;
-    }
-
-    .progress-track {
-        width: 100%;
-        height: 6px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.14);
-        overflow: hidden;
-    }
-
-    .progress-fill {
-        height: 100%;
-        border-radius: 999px;
-        background: var(--accent);
-        transition: width 0.2s linear;
-    }
-
-    .time-row {
-        display: flex;
-        justify-content: space-between;
-        margin-top: 8px;
-        font-size: 0.86rem;
-        color: var(--muted);
-        font-variant-numeric: tabular-nums;
-    }
-
-    .transport {
-        display: flex;
-        gap: 10px;
-        margin-top: 20px;
-    }
-
-    .side-panel {
-        display: flex;
-        flex-direction: column;
-        gap: 20px;
-        min-height: 0;
-    }
-
-    .qr-card,
-    .queue-card {
-        border-radius: 20px;
-        background: var(--surface);
-        border: 1px solid var(--border);
-        backdrop-filter: blur(20px);
-    }
-
-    .qr-card {
-        display: flex;
-        align-items: center;
-        gap: 20px;
-        padding: 18px;
-    }
-
-    .qr-frame {
-        flex-shrink: 0;
-        width: 148px;
-        height: 148px;
-        padding: 8px;
-        border-radius: 14px;
-        background: #ffffff;
-    }
-
-    .qr-frame img {
-        width: 100%;
-        height: 100%;
-        display: block;
-    }
-
-    .qr-info {
+    .hero-meta {
         display: flex;
         flex-direction: column;
         align-items: flex-start;
-        gap: 6px;
+        gap: 8px;
+        min-width: 0;
+        padding-top: 8px;
+    }
+
+    .hero-title {
+        font-size: clamp(2rem, 3.6vw, 3.4rem);
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.06;
+        word-break: break-word;
+    }
+
+    .hero-title.muted {
+        color: var(--muted);
+    }
+
+    .hero-artist {
+        font-size: clamp(1.05rem, 1.65vw, 1.45rem);
+        color: rgba(255, 255, 255, 0.72);
+        line-height: 1.3;
+    }
+
+    .contributor {
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 11px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        color: rgba(255, 255, 255, 0.9);
+    }
+
+    .lyrics-column {
+        height: 100%;
+        min-height: 0;
         min-width: 0;
     }
 
-    .qr-label {
-        font-size: 0.86rem;
-        color: var(--muted);
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        font-weight: 600;
+    .sep {
+        margin: 0 7px;
+        opacity: 0.45;
     }
 
-    .room-code {
-        font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", monospace;
-        font-size: clamp(2rem, 3vw, 2.7rem);
-        font-weight: 800;
-        letter-spacing: 0.14em;
-        line-height: 1.05;
+    /* Right Sidebar: Play queue + Bottom-right QR card */
+    .side-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        min-height: 0;
     }
 
-    .join-url {
-        max-width: 100%;
-        font-size: 0.8rem;
-        color: var(--muted);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+    .queue-card,
+    .qr-card {
+        border-radius: 16px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        backdrop-filter: blur(24px);
     }
 
     .queue-card {
@@ -1119,62 +1373,79 @@
         min-height: 0;
         display: flex;
         flex-direction: column;
-        padding: 18px;
+        padding: 16px 14px;
     }
 
     .queue-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        margin-bottom: 14px;
+        padding: 0 4px 10px;
     }
 
     .queue-head h2 {
-        font-size: 1rem;
+        font-size: 0.98rem;
         font-weight: 700;
+        letter-spacing: -0.01em;
+    }
+
+    .queue-section-label {
+        font-size: 0.72rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: rgba(255, 255, 255, 0.5);
+        padding: 4px 6px 6px;
+    }
+
+    .queue-section-label.next-label {
+        margin-top: 8px;
     }
 
     .queue-empty {
         color: var(--muted);
-        font-size: 0.92rem;
+        font-size: 0.88rem;
         margin: auto 0;
         text-align: center;
+        padding: 12px;
     }
 
     .queue-list {
         list-style: none;
+        flex: 1;
+        min-height: 0;
         overflow-y: auto;
         display: flex;
         flex-direction: column;
-        gap: 8px;
-        padding-right: 4px;
+        gap: 2px;
+        padding-right: 2px;
     }
 
     .queue-item {
         display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 9px 10px;
-        border-radius: 12px;
-        background: rgba(255, 255, 255, 0.04);
-        border: 1px solid rgba(255, 255, 255, 0.05);
+        gap: 10px;
+        padding: 7px 6px;
+        border-radius: 10px;
+        transition: background 0.14s ease;
     }
 
-    .q-index {
-        width: 20px;
-        text-align: center;
-        font-size: 0.84rem;
-        color: var(--muted);
-        font-variant-numeric: tabular-nums;
+    .queue-item:hover {
+        background: rgba(255, 255, 255, 0.07);
+    }
+
+    .queue-item.is-current {
+        background: rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.08);
     }
 
     .q-thumb {
-        width: 42px;
-        height: 42px;
-        border-radius: 8px;
+        width: 38px;
+        height: 38px;
+        border-radius: 6px;
         object-fit: cover;
         flex-shrink: 0;
-        background: rgba(255, 255, 255, 0.07);
+        background: rgba(255, 255, 255, 0.08);
     }
 
     .q-thumb.placeholder {
@@ -1192,7 +1463,7 @@
     }
 
     .q-title {
-        font-size: 0.94rem;
+        font-size: 0.88rem;
         font-weight: 600;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1200,7 +1471,7 @@
     }
 
     .q-sub {
-        font-size: 0.8rem;
+        font-size: 0.76rem;
         color: var(--muted);
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1208,36 +1479,267 @@
     }
 
     .q-dur {
-        font-size: 0.8rem;
+        font-size: 0.75rem;
         color: var(--muted);
         font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
     }
 
     .q-remove {
-        width: 28px;
-        height: 28px;
-        border-radius: 8px;
+        display: inline-grid;
+        place-items: center;
+        width: 26px;
+        height: 26px;
+        border-radius: 6px;
         border: none;
         background: transparent;
-        color: var(--muted);
-        font-size: 1.2rem;
-        line-height: 1;
+        color: rgba(255, 255, 255, 0.5);
+        flex-shrink: 0;
+        transition: background 0.14s ease, color 0.14s ease;
     }
 
     .q-remove:hover {
-        background: rgba(255, 255, 255, 0.1);
-        color: var(--text);
+        background: rgba(255, 255, 255, 0.14);
+        color: #ffffff;
     }
 
+    /* Bottom-right compact QR card */
+    .qr-card {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 12px;
+        background: var(--surface-strong);
+    }
+
+    .qr-frame {
+        flex-shrink: 0;
+        display: grid;
+        place-items: center;
+        width: 108px;
+        height: 108px;
+        padding: 6px;
+        border: none;
+        border-radius: 10px;
+        background: #ffffff;
+        overflow: hidden;
+        line-height: 0;
+        appearance: none;
+        -webkit-appearance: none;
+        transition: transform 0.15s ease;
+    }
+
+    .qr-frame:hover {
+        transform: scale(1.03);
+    }
+
+    .qr-frame img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        display: block;
+    }
+
+    .qr-placeholder {
+        width: 100%;
+        height: 100%;
+        display: grid;
+        place-items: center;
+        color: #0b0d12;
+        opacity: 0.35;
+    }
+
+    .qr-info {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 3px;
+        min-width: 0;
+    }
+
+    .qr-label {
+        font-size: 0.68rem;
+        color: rgba(255, 255, 255, 0.58);
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        font-weight: 600;
+    }
+
+    .room-code {
+        font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", monospace;
+        font-size: clamp(1.55rem, 2.05vw, 2.05rem);
+        font-weight: 800;
+        letter-spacing: 0.12em;
+        line-height: 1.05;
+    }
+
+    .join-url {
+        max-width: 100%;
+        font-size: 0.72rem;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .qr-regen {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 3px;
+        padding: 2px 0;
+        background: none;
+        border: none;
+        color: var(--accent);
+        font-size: 0.74rem;
+        font-weight: 600;
+    }
+
+    .qr-regen:hover {
+        text-decoration: underline;
+    }
+
+    /* Bottom Player Bar (no quality badge) */
+    .player-bar {
+        position: relative;
+        z-index: 3;
+        flex-shrink: 0;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(300px, 1.35fr) minmax(0, 1fr);
+        align-items: center;
+        gap: 20px;
+        height: 82px;
+        padding: 0 24px;
+        background: rgba(10, 12, 16, 0.68);
+        border-top: 1px solid var(--border-subtle);
+        backdrop-filter: blur(22px);
+    }
+
+    .player-left {
+        min-width: 0;
+    }
+
+    .p-meta {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+    }
+
+    .p-title {
+        font-size: 0.94rem;
+        font-weight: 700;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .p-title.muted {
+        color: var(--muted);
+    }
+
+    .p-artist {
+        font-size: 0.78rem;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .player-center {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+    }
+
+    .transport {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+    }
+
+    .ctrl-play {
+        display: grid;
+        place-items: center;
+        width: 36px;
+        height: 36px;
+        border-radius: 999px;
+        border: none;
+        background: #f5f6f8;
+        color: #0b0d12;
+        transition: transform 0.14s ease, filter 0.14s ease;
+    }
+
+    .ctrl-play:hover {
+        transform: scale(1.06);
+        filter: brightness(1.05);
+    }
+
+    .ctrl-skip {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        border-radius: 999px;
+        border: none;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.85);
+        transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .ctrl-skip:hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
+    }
+
+    .progress-row {
+        display: grid;
+        grid-template-columns: 38px 1fr 38px;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        max-width: 520px;
+    }
+
+    .time-text {
+        font-size: 0.72rem;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        text-align: center;
+    }
+
+    .progress-track {
+        width: 100%;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.2);
+        overflow: hidden;
+    }
+
+    .progress-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: #ffffff;
+        transition: width 0.2s linear;
+    }
+
+    .player-right {
+        min-width: 0;
+    }
+
+    /* Modals */
     .modal-backdrop {
         position: fixed;
         inset: 0;
-        z-index: 20;
+        z-index: 30;
         display: grid;
         place-items: center;
         padding: 20px;
-        background: rgba(0, 0, 0, 0.65);
-        backdrop-filter: blur(8px);
+        background: rgba(0, 0, 0, 0.68);
+        backdrop-filter: blur(10px);
     }
 
     .modal {
@@ -1248,6 +1750,10 @@
         border: 1px solid var(--border);
     }
 
+    .modal.qr-modal {
+        width: min(360px, 100%);
+    }
+
     .modal-head {
         display: flex;
         align-items: center;
@@ -1256,7 +1762,42 @@
     }
 
     .modal-head h2 {
-        font-size: 1.15rem;
+        font-size: 1.12rem;
+    }
+
+    .qr-modal-body {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        text-align: center;
+    }
+
+    .qr-modal-frame {
+        width: 260px;
+        height: 260px;
+        padding: 12px;
+        border-radius: 16px;
+        background: #ffffff;
+    }
+
+    .qr-modal-frame img {
+        width: 100%;
+        height: 100%;
+        display: block;
+    }
+
+    .qr-modal-code {
+        font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", monospace;
+        font-size: 2.2rem;
+        font-weight: 800;
+        letter-spacing: 0.16em;
+    }
+
+    .qr-modal-url {
+        font-size: 0.82rem;
+        color: var(--muted);
+        word-break: break-all;
     }
 
     .modal-actions {
@@ -1270,14 +1811,37 @@
         flex: 1;
     }
 
-    @media (max-width: 960px) {
-        .tv-grid {
+    @media (max-width: 1080px) {
+        .main-stage.lyrics-off .cover-column {
+            flex-direction: column;
+            gap: 18px;
+        }
+
+        .main-stage.lyrics-off .cover-frame {
+            width: min(44vh, 360px);
+        }
+    }
+
+    @media (max-width: 900px) {
+        .room-grid {
             grid-template-columns: 1fr;
             overflow-y: auto;
         }
 
-        .cover-frame {
-            width: 240px;
+        .main-stage.lyrics-on {
+            grid-template-columns: 1fr;
+        }
+
+        .lyrics-column {
+            min-height: 300px;
+        }
+
+        .player-bar {
+            grid-template-columns: 1fr 1.4fr;
+        }
+
+        .player-right {
+            display: none;
         }
     }
 </style>
