@@ -35,6 +35,7 @@ pub struct RoomStore {
     pub locked: bool,
     pub now_playing: Option<NowPlaying>,
     pub queue: Vec<Track>,
+    pub pending_removals: HashMap<String, (usize, Track)>,
     pub hosts: HashMap<u64, Tx>,
     pub bridge: Option<(u64, Tx)>,
     pub guests: HashMap<u64, GuestEntry>,
@@ -111,6 +112,20 @@ impl AppState {
             .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
     }
 
+    fn restore_pending_removals_locked(store: &mut RoomStore) {
+        let mut pending: Vec<(usize, Track)> = store
+            .pending_removals
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        // Sort ascending by original index so sequential inserts preserve order
+        pending.sort_by_key(|(pos, _)| *pos);
+        for (orig_pos, track) in pending {
+            let idx = orig_pos.min(store.queue.len());
+            store.queue.insert(idx, track);
+        }
+    }
+
     fn kick_all_guests_locked(store: &mut RoomStore, reason: &str) {
         for (_, entry) in store.guests.drain() {
             let _ = entry.tx.send(WsOut::Close(reason.to_string()));
@@ -184,6 +199,7 @@ impl AppState {
         let is_active = store.bridge.as_ref().is_some_and(|(id, _)| *id == conn_id);
         if is_active {
             store.bridge = None;
+            Self::restore_pending_removals_locked(&mut store);
             info!(conn_id, "bridge disconnected");
             Self::broadcast_locked(&mut store);
         }
@@ -246,6 +262,7 @@ impl AppState {
             .is_some_and(|(_, tx)| tx.send(WsOut::Text(payload)).is_ok());
         if !sent && store.bridge.is_some() {
             store.bridge = None;
+            Self::restore_pending_removals_locked(&mut store);
             Self::broadcast_locked(&mut store);
         }
         sent
@@ -270,6 +287,7 @@ impl AppState {
         store.join_url = None;
         store.locked = false;
         store.queue.clear();
+        store.pending_removals.clear();
         store.last_add_by_client.clear();
         Self::kick_all_guests_locked(&mut store, "The host ended the room.");
         info!("room ended");
@@ -311,7 +329,7 @@ impl AppState {
 
         let removed = store.queue.remove(pos);
         let cmd = ServerMessage::CmdQueueRemove {
-            track_id: removed.track_id,
+            track_id: removed.track_id.clone(),
             queue_item_id: queue_item_id.to_string(),
         }
         .to_json();
@@ -321,8 +339,26 @@ impl AppState {
             .as_ref()
             .is_some_and(|(_, tx)| tx.send(WsOut::Text(cmd)).is_ok());
 
-        if store.bridge.is_some() && !bridge_alive {
-            store.bridge = None;
+        if !bridge_alive {
+            // Immediate rollback if the bridge is offline or the channel is closed
+            let idx = pos.min(store.queue.len());
+            store.queue.insert(idx, removed);
+            if store.bridge.is_some() {
+                store.bridge = None;
+                Self::restore_pending_removals_locked(&mut store);
+            }
+            let err_payload = ServerMessage::Error {
+                message: "Tidal bridge is offline; track was not removed from queue.".to_string(),
+            }
+            .to_json();
+            store
+                .hosts
+                .retain(|_, tx| tx.send(WsOut::Text(err_payload.clone())).is_ok());
+        } else {
+            // Hold onto the removed item until the bridge confirms with an ack
+            store
+                .pending_removals
+                .insert(queue_item_id.to_string(), (pos, removed));
         }
 
         Self::broadcast_locked(&mut store);
@@ -330,8 +366,9 @@ impl AppState {
 
     pub async fn clear_queue(&self) {
         let mut store = self.store.write().await;
-        if !store.queue.is_empty() {
+        if !store.queue.is_empty() || !store.pending_removals.is_empty() {
             store.queue.clear();
+            store.pending_removals.clear();
             Self::broadcast_locked(&mut store);
         }
     }
@@ -375,6 +412,39 @@ impl AppState {
         ok: bool,
         error: Option<&str>,
     ) {
+        let mut store = self.store.write().await;
+
+        if action == "cmd_queue_remove" {
+            if let Some(qid) = queue_item_id {
+                if let Some((orig_pos, track)) = store.pending_removals.remove(qid) {
+                    if ok {
+                        info!(action, queue_item_id = qid, "bridge ack ok");
+                        return;
+                    }
+                    let idx = orig_pos.min(store.queue.len());
+                    store.queue.insert(idx, track);
+                } else if ok {
+                    info!(action, queue_item_id = qid, "bridge ack ok");
+                    return;
+                }
+            } else if ok {
+                info!(action, "bridge ack ok");
+                return;
+            }
+
+            let err_msg = error.unwrap_or("Bridge action failed");
+            warn!(action, queue_item_id, error = err_msg, "bridge ack failed; restored track");
+            let err_payload = ServerMessage::Error {
+                message: format!("Tidal bridge error ({action}): {err_msg}"),
+            }
+            .to_json();
+            store
+                .hosts
+                .retain(|_, tx| tx.send(WsOut::Text(err_payload.clone())).is_ok());
+            Self::broadcast_locked(&mut store);
+            return;
+        }
+
         if ok {
             info!(action, queue_item_id, "bridge ack ok");
             return;
@@ -382,8 +452,7 @@ impl AppState {
         let err_msg = error.unwrap_or("Bridge action failed");
         warn!(action, queue_item_id, error = err_msg, "bridge ack failed");
 
-        let mut store = self.store.write().await;
-        if action == "queue_add" {
+        if action == "queue_add" || action == "cmd_queue_add" {
             if let Some(qid) = queue_item_id {
                 store.queue.retain(|t| t.queue_item_id.as_deref() != Some(qid));
             }
@@ -451,6 +520,7 @@ impl AppState {
 
         if !bridge_ok {
             store.bridge = None;
+            Self::restore_pending_removals_locked(&mut store);
             Self::broadcast_locked(&mut store);
             return Err(EnqueueError::BridgeOffline);
         }

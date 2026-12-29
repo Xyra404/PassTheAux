@@ -7,7 +7,9 @@ type DynamicRecord = Record<string, unknown>;
 type AnyFn = (...args: unknown[]) => unknown;
 
 function asRecord(value: unknown): DynamicRecord {
-    return typeof value === "object" && value !== null ? (value as DynamicRecord) : {};
+    return (typeof value === "object" || typeof value === "function") && value !== null
+        ? (value as DynamicRecord)
+        : {};
 }
 
 function getFn(obj: unknown, key: string): AnyFn | undefined {
@@ -213,19 +215,16 @@ export class TidalAdapter {
     }
 
     private readProgressMs(): number {
-        const playStateRec = asRecord(PlayState);
-        const rawTime =
-            typeof playStateRec.currentTime === "number" && Number.isFinite(playStateRec.currentTime)
-                ? playStateRec.currentTime
-                : playStateRec.playTime;
+    const playStateRec = asRecord(PlayState);
+    const rawTime =
+        typeof playStateRec.currentTime === "number" && Number.isFinite(playStateRec.currentTime)
+            ? playStateRec.currentTime
+            : playStateRec.playTime;
 
-        if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
-            const ms = Math.max(0, Math.round(rawTime * 1000));
-            if (ms > 0 || this.progressMs === 0) {
-                this.progressMs = ms;
-            }
-        }
-        return this.progressMs;
+    if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
+        this.progressMs = Math.max(0, Math.round(rawTime * 1000));
+    }
+    return this.progressMs;
     }
 
     public async enqueueTrack(trackId: string): Promise<void> {
@@ -310,24 +309,18 @@ export class TidalAdapter {
     public removeTrack(trackId: string): boolean {
         const targetId = String(trackId).trim();
         const playStateRec = asRecord(PlayState);
-        const playQueue = asRecord(playStateRec.playQueue);
+        let playQueue = asRecord(playStateRec.playQueue);
+
+        if (!Array.isArray(playQueue.elements)) {
+            const store = asRecord(asRecord(redux).store);
+            const getState = getFn(store, "getState");
+            if (getState) {
+                playQueue = asRecord(asRecord(getState()).playQueue);
+            }
+        }
+
         const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
         const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
-
-        const reduxRec = asRecord(redux);
-        const store = asRecord(reduxRec.store);
-        const getState = getFn(store, "getState");
-        const state = getState ? asRecord(getState()) : {};
-        const actions = asRecord(reduxRec.actions);
-
-        console.log("[PassTheAux Bridge] removeTrack debug", {
-            targetId,
-            playStateKeys: Object.getOwnPropertyNames(PlayState),
-            reduxKeys: Object.keys(reduxRec),
-            playQueueActions: Object.keys(actions).filter((k) => k.toLowerCase().includes("queue")),
-            stateKeys: Object.keys(state),
-            reduxPlayQueue: state.playQueue ?? null
-        });
 
         if (!elements || !updatePlayQueue) {
             throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
