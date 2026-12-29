@@ -136,7 +136,7 @@ jobs:
                   )
 
                   if [ -f "${DIST_DIR}/index.mjs" ]; then
-                      PLUGIN_BASE="passtheaux-plugin-v${RELEASE_VERSION}"
+                      PLUGIN_BASE="passtheaux-plugin"
                       PLUGIN_ASSET="${PLUGIN_BASE}.mjs"
                       cp "${DIST_DIR}/index.mjs" "${OUT_DIR}/${PLUGIN_ASSET}"
 
@@ -148,7 +148,7 @@ jobs:
                               ? JSON.parse(fs.readFileSync(pkgPath, "utf8"))
                               : { name: "PassTheAux" };
 
-                          // 1. Write store.json
+                          // 1. Write store.json pointing at the unversioned asset
                           const store = {
                               ...basePkg,
                               version: process.env.RELEASE_VERSION,
@@ -159,7 +159,7 @@ jobs:
                               JSON.stringify(store, null, 4) + "\n"
                           );
 
-                          // 2. Write companion passtheaux-plugin-v<version>.json with hash
+                          // 2. Write companion passtheaux-plugin.json with updated version & hash
                           const mjsBytes = fs.readFileSync(`${process.env.DIST_DIR}/index.mjs`);
                           const hash = crypto
                               .createHash("sha256")
@@ -284,11 +284,22 @@ jobs:
                   mkdir -p "$STAGE_DIR" "$OUT_DIR"
                   cp "$BIN_PATH" "${STAGE_DIR}/${BIN_NAME}"
 
-                  for extra in ".env.example" "Dockerfile" "docker-compose.yml"; do
+                  for extra in ".env.example" "Dockerfile" "docker-compose.yml" "Cargo.toml" "Cargo.lock"; do
                       if [ -f "${SERVER_DIR}/${extra}" ]; then
                           cp "${SERVER_DIR}/${extra}" "${STAGE_DIR}/${extra}"
                       fi
                   done
+
+                  for dir in "src" "static"; do
+                      if [ -d "${SERVER_DIR}/${dir}" ]; then
+                          cp -r "${SERVER_DIR}/${dir}" "${STAGE_DIR}/${dir}"
+                      fi
+                  done
+
+                  if [ ! -f "${STAGE_DIR}/Cargo.lock" ] || [ ! -d "${STAGE_DIR}/src" ]; then
+                      echo "Error: missing Cargo.lock or src/ in staged server archive." >&2
+                      exit 1
+                  fi
 
                   ARCHIVE_BASE="passtheaux-server-v${RELEASE_VERSION}-${PLATFORM}"
                   if [ "$ARCHIVE" = "tar.gz" ]; then
