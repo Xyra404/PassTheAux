@@ -118,26 +118,35 @@
         };
     });
 
+    const playbackTrackId = $derived(nowPlaying?.track.trackId ?? null);
+    const playbackIsPlaying = $derived(nowPlaying?.isPlaying ?? false);
+    const playbackProgressMs = $derived(nowPlaying?.progressMs ?? 0);
+    const playbackUpdatedAtMs = $derived(nowPlaying?.updatedAtMs ?? 0);
+    const playbackDurationMs = $derived(nowPlaying?.track.durationMs ?? 0);
+
     $effect(() => {
-        const np = nowPlaying;
-        if (!np) {
+        const trackId = playbackTrackId;
+        const isPlaying = playbackIsPlaying;
+        const anchorProgress = playbackProgressMs;
+        const _updatedAt = playbackUpdatedAtMs;
+        const duration = playbackDurationMs;
+
+        if (!trackId) {
             displayProgressMs = 0;
             return;
         }
 
-        // Anchor locally on each server update to avoid clock skew between laptop and server.
-        const anchorProgress = np.progressMs;
+        // Only re-anchor when actual playback state changes, not on queue-only StateSyncs.
         const anchorLocal = Date.now();
-        const duration = np.track.durationMs;
 
         const update = () => {
-            const elapsed = np.isPlaying ? Math.max(0, Date.now() - anchorLocal) : 0;
+            const elapsed = isPlaying ? Math.max(0, Date.now() - anchorLocal) : 0;
             const next = anchorProgress + elapsed;
             displayProgressMs = duration > 0 ? Math.min(duration, next) : next;
         };
 
         update();
-        if (!np.isPlaying) {
+        if (!isPlaying) {
             return;
         }
 
