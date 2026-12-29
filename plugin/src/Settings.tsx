@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { LunaSecureTextSetting, LunaSettings, LunaTextSetting } from "@luna/ui";
+import { LunaButtonSetting, LunaSecureTextSetting, LunaSettings, LunaTextSetting } from "@luna/ui";
 import { configureBridge, getBridgeConfig } from "./index";
 
 export const Settings = () => {
@@ -14,9 +14,7 @@ export const Settings = () => {
                 desc="WebSocket bridge endpoint (e.g. ws://localhost:8787/ws?role=bridge)"
                 value={serverUrl}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
-                    const next = e.target.value;
-                    setServerUrl(next);
-                    configureBridge({ serverUrl: next });
+                    setServerUrl(e.target.value);
                 }}
             />
             <LunaSecureTextSetting
@@ -24,10 +22,12 @@ export const Settings = () => {
                 desc="Exact BRIDGE_TOKEN from passtheaux-server/.env"
                 value={bridgeToken}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
-                    const next = e.target.value;
-                    setBridgeToken(next);
-                    configureBridge({ bridgeToken: next });
+                    setBridgeToken(e.target.value);
                 }}
+            />
+            <LunaButtonSetting
+                title="Save"
+                onClick={() => configureBridge({ serverUrl, bridgeToken })}
             />
         </LunaSettings>
     );

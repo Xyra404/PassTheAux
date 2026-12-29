@@ -1,21 +1,16 @@
 import esbuild from "esbuild";
+import { pluginBuildOptions } from "luna/build";
 
 declare const process: { argv: string[] };
 
 const watch = process.argv.includes("--watch");
 
-const options: esbuild.BuildOptions = {
+const options: esbuild.BuildOptions = await pluginBuildOptions(".", {
     entryPoints: ["src/index.ts"],
-    bundle: true,
-    format: "esm",
-    platform: "neutral",
-    target: "es2022",
     outfile: "dist/index.mjs",
     sourcemap: true,
     minify: !watch,
-    jsx: "automatic",
-    external: ["@luna/*", "react", "react/jsx-runtime"]
-};
+});
 
 if (watch) {
     const ctx = await esbuild.context(options);

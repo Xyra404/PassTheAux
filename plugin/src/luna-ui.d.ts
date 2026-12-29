@@ -20,4 +20,11 @@ declare module "@luna/ui" {
         value?: string;
         onChange?: (e: React.ChangeEvent<HTMLInputElement>) => void;
     }>;
+
+    export const LunaButtonSetting: React.ComponentType<{
+        title: string;
+        desc?: string;
+        children?: React.ReactNode;
+        onClick?: () => void;
+    }>;
 }
