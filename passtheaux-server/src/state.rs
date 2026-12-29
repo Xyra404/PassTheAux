@@ -366,11 +366,52 @@ impl AppState {
 
     pub async fn clear_queue(&self) {
         let mut store = self.store.write().await;
-        if !store.queue.is_empty() || !store.pending_removals.is_empty() {
-            store.queue.clear();
-            store.pending_removals.clear();
-            Self::broadcast_locked(&mut store);
+        if store.queue.is_empty() && store.pending_removals.is_empty() {
+            return;
         }
+
+        let to_remove = std::mem::take(&mut store.queue);
+        let mut failed: Vec<Track> = Vec::new();
+        let mut bridge_dead = false;
+
+        for (pos, track) in to_remove.into_iter().enumerate() {
+            let Some(qid) = track.queue_item_id.clone() else {
+                continue;
+            };
+
+            if bridge_dead {
+                failed.push(track);
+                continue;
+            }
+
+            let cmd = ServerMessage::CmdQueueRemove {
+                track_id: track.track_id.clone(),
+                queue_item_id: qid.clone(),
+            }
+            .to_json();
+
+            let sent = store
+                .bridge
+                .as_ref()
+                .is_some_and(|(_, tx)| tx.send(WsOut::Text(cmd)).is_ok());
+
+            if sent {
+                store.pending_removals.insert(qid, (pos, track));
+            } else {
+                bridge_dead = true;
+                failed.push(track);
+            }
+        }
+
+        if bridge_dead {
+            store.queue = failed;
+            if store.bridge.is_some() {
+                store.bridge = None;
+                Self::restore_pending_removals_locked(&mut store);
+            }
+        }
+
+        Self::broadcast_locked(&mut store);
     }
 
     pub async fn update_now_playing(&self, np: Option<NowPlaying>) {
