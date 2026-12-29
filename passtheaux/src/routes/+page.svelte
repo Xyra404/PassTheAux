@@ -1,4 +1,5 @@
 <script lang="ts">
+    import UpdateBanner from "$lib/components/UpdateBanner.svelte";
     import { getCurrentWindow } from "@tauri-apps/api/window";
     import QRCode from "qrcode";
     import { onMount } from "svelte";
@@ -285,6 +286,8 @@
         };
     });
 </script>
+
+<UpdateBanner />
 
 <div class="app-shell">
     {#if nowPlaying?.track.coverUrl}

@@ -3,6 +3,7 @@ mod http;
 mod protocol;
 mod state;
 mod tidal;
+mod update_check;
 mod ws;
 
 use std::sync::Arc;
@@ -30,6 +31,8 @@ async fn main() {
                 .unwrap_or_else(|_| EnvFilter::new("passtheaux_server=info,tower_http=info")),
         )
         .init();
+
+    update_check::spawn_update_check();
 
     let config = match Config::from_env() {
         Ok(cfg) => cfg,

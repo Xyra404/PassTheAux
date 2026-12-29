@@ -13,7 +13,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            app.handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())?;
+
             let path = config::config_path(app.handle())?;
             let cfg = config::load(&path);
             let should_autoconnect = cfg.auto_connect && !cfg.server_url.trim().is_empty();
