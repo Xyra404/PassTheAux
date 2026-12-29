@@ -26,7 +26,8 @@ export type ServerBridgeMessage =
     | { type: "cmd_toggle_play" }
     | { type: "cmd_pause" }
     | { type: "cmd_play" }
-    | { type: "cmd_request_sync" };
+    | { type: "cmd_request_sync" }
+    | { type: "cmd_queue_remove"; queueItemId: string; trackId: string };
 
 /** Messages sent from the bridge plugin to the Axum server. */
 export type BridgeEvent =

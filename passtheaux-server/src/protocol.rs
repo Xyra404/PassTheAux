@@ -60,6 +60,12 @@ pub enum ServerMessage {
         #[serde(rename = "queueItemId")]
         queue_item_id: String,
     },
+    CmdQueueRemove {
+        #[serde(rename = "trackId")]
+        track_id: String,
+        #[serde(rename = "queueItemId")]
+        queue_item_id: String,
+    },
     CmdSkip,
     CmdTogglePlay,
     #[allow(dead_code)]
@@ -68,6 +74,8 @@ pub enum ServerMessage {
     CmdPlay,
     CmdRequestSync,
 }
+
+
 
 impl ServerMessage {
     pub fn to_json(&self) -> String {
