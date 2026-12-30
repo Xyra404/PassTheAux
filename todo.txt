@@ -1,2 +1,7 @@
 track time number and bar on site and in tauri app doesnt updateafter scrolling through bar in tidal,
 the song has to be paused and unpaused, and it resyncs the time (and the lyrics)
+
+admin webpage with full control
++ rearrange the queue, both on admin page, and on the tauri app
+
+fix the probable security problems
