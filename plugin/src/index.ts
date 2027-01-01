@@ -146,7 +146,7 @@ const client = new BridgeWsClient(currentConfig, {
                 break;
         }
     }
-});
+}, { allowInsecure: currentConfig.allowInsecure });
 
 adapter.attach(unloads, {
     onNowPlaying: (nowPlaying) => {

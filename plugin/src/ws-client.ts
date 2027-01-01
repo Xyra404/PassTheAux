@@ -95,14 +95,14 @@ export class BridgeWsClient {
     private attempt = 0;
     private generation = 0;
     private disposed = false;
-    private readonly allowInsecure: boolean;
+    private allowInsecure: boolean;
 
     constructor(
         private config: BridgeConfig,
         private readonly handlers: BridgeClientHandlers,
         options: BridgeClientOptions = {}
     ) {
-        this.allowInsecure = Boolean(options.allowInsecure);
+        this.allowInsecure = Boolean(options.allowInsecure ?? config.allowInsecure);
     }
 
     private log(...args: unknown[]): void {
@@ -113,6 +113,7 @@ export class BridgeWsClient {
 
     public updateConfig(next: BridgeConfig): void {
         this.config = next;
+        this.allowInsecure = Boolean(next.allowInsecure);
         this.reconnect();
     }
 

@@ -4,7 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio::time::Instant;
@@ -20,8 +20,16 @@ pub const SNAPSHOT_EVENT: &str = "client-snapshot";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WS_WRITE_BUFFER_BYTES: usize = 512 * 1024;
+
+fn local_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
 
 pub struct AppState {
     pub config: RwLock<AppConfig>,
@@ -405,8 +413,22 @@ async fn handle_server_text(app: &AppHandle, state: &Arc<AppState>, gen: u64, ra
     }
 
     match serde_json::from_str::<ServerMessage>(raw) {
-        Ok(ServerMessage::StateSync { state: room }) => {
+        Ok(ServerMessage::StateSync { state: mut room }) => {
             let mut snap = state.snapshot.write().await;
+            let playback_changed = match (&snap.room.now_playing, &room.now_playing) {
+                (Some(previous), Some(next)) => {
+                    previous.track.track_id != next.track.track_id
+                        || previous.progress_ms != next.progress_ms
+                        || previous.is_playing != next.is_playing
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            if playback_changed {
+                if let Some(now_playing) = room.now_playing.as_mut() {
+                    now_playing.updated_at_ms = local_now_ms();
+                }
+            }
             snap.room = room;
             snap.last_error = None;
             emit_snapshot(app, &snap);

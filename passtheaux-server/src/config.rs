@@ -9,6 +9,13 @@ const MIN_TOKEN_DISTINCT_CHARS: usize = 6;
 const DEFAULT_MAX_GUESTS: usize = 100;
 const MAX_ALLOWED_COOLDOWN_SECS: u64 = 300;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustedProxyHeader {
+    CfConnectingIp,
+    XRealIp,
+    XForwardedFor,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bind_addr: String,
@@ -17,6 +24,8 @@ pub struct Config {
     pub bridge_token: String,
     pub allowed_origins: Vec<String>,
     pub trust_proxy: bool,
+    pub trusted_proxy_header: Option<TrustedProxyHeader>,
+    pub trusted_proxy_hops: usize,
     pub max_guests: usize,
     pub tidal_client_id: Option<String>,
     pub tidal_client_secret: Option<String>,
@@ -34,6 +43,8 @@ impl fmt::Debug for Config {
             .field("bridge_token", &"<redacted>")
             .field("allowed_origins", &self.allowed_origins)
             .field("trust_proxy", &self.trust_proxy)
+            .field("trusted_proxy_header", &self.trusted_proxy_header)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("max_guests", &self.max_guests)
             .field("tidal_client_id", &self.tidal_client_id)
             .field(
@@ -93,6 +104,43 @@ impl Config {
         }
 
         let trust_proxy = parse_bool_env("TRUST_PROXY", false)?;
+        let trusted_proxy_header = match non_empty_env("TRUST_PROXY_HEADER")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("none") => None,
+            Some("cf-connecting-ip") => Some(TrustedProxyHeader::CfConnectingIp),
+            Some("x-real-ip") => Some(TrustedProxyHeader::XRealIp),
+            Some("x-forwarded-for") => Some(TrustedProxyHeader::XForwardedFor),
+            Some(_) => {
+                return Err(
+                    "TRUST_PROXY_HEADER must be cf-connecting-ip, x-real-ip, x-forwarded-for, or none"
+                        .to_string(),
+                );
+            }
+        };
+        if trust_proxy && trusted_proxy_header.is_none() {
+            return Err(
+                "TRUST_PROXY=true requires TRUST_PROXY_HEADER to select a trusted ingress header"
+                    .to_string(),
+            );
+        }
+        let trusted_proxy_hops = if trusted_proxy_header == Some(TrustedProxyHeader::XForwardedFor)
+        {
+            let raw = non_empty_env("TRUST_PROXY_HOPS").ok_or_else(|| {
+                "TRUST_PROXY_HEADER=x-forwarded-for requires TRUST_PROXY_HOPS".to_string()
+            })?;
+            let hops = raw
+                .parse::<usize>()
+                .map_err(|_| "TRUST_PROXY_HOPS must be a positive integer".to_string())?;
+            if hops == 0 {
+                return Err("TRUST_PROXY_HOPS must be a positive integer".to_string());
+            }
+            hops
+        } else {
+            0
+        };
 
         let max_guests = env::var("MAX_GUESTS")
             .ok()
@@ -127,6 +175,8 @@ impl Config {
             bridge_token,
             allowed_origins,
             trust_proxy,
+            trusted_proxy_header,
+            trusted_proxy_hops,
             max_guests,
             tidal_client_id,
             tidal_client_secret,

@@ -178,9 +178,12 @@ Configure the bridge via plugin settings or TidaLuna DevTools:
 configureBridge({
     serverUrl: "https://aux.example.com",
     bridgeToken: "replace-with-your-bridge-token",
+    allowInsecure: false,
     debug: false
 });
 ```
+
+Set `allowInsecure: true` only for a trusted LAN/Tailscale connection using `http://` or `ws://`; the bridge token will be sent in plaintext.
 
 Settings are persisted in local storage under `passtheaux-bridge:config`. Once connected, the bridge sends a now-playing snapshot and handles queue add, queue remove, skip, pause, resume, and play/pause toggle commands.
 
@@ -219,6 +222,9 @@ npm run tauri build
 | `HOST_TOKEN` | Yes | — | Secret required for desktop host WebSocket auth |
 | `BRIDGE_TOKEN` | Yes | — | Secret required for TidaLuna bridge auth |
 | `ALLOWED_ORIGINS` | No | Empty | Comma-separated CORS origins |
+| `TRUST_PROXY` | No | `false` | Trust only the explicitly selected proxy header below |
+| `TRUST_PROXY_HEADER` | No | `none` | Trusted client IP header: `cf-connecting-ip`, `x-real-ip`, or `x-forwarded-for` |
+| `TRUST_PROXY_HOPS` | For XFF | — | Number of trusted proxy hops, required when using `x-forwarded-for` |
 | `TIDAL_CLIENT_ID` | No | Empty | Tidal Developer API client ID |
 | `TIDAL_CLIENT_SECRET` | No | Empty | Tidal Developer API client secret |
 | `TIDAL_COUNTRY_CODE` | No | `FR` | Tidal catalog market/country code |
@@ -284,6 +290,7 @@ Merging `dev` into `main` triggers `.github/workflows/release.yml`, which automa
 
 - Keep `HOST_TOKEN` and `BRIDGE_TOKEN` private and distinct; both are verified with constant-time comparison.
 - Use HTTPS/WSS outside trusted local networks and restrict `ALLOWED_ORIGINS` as needed.
+- When using `TRUST_PROXY`, configure exactly the header your ingress overwrites. For `x-forwarded-for`, set `TRUST_PROXY_HOPS` to the number of trusted proxies. The ingress must overwrite the selected header, and direct access to the server origin must be blocked; otherwise clients can spoof their IP and bypass IP-based limits.
 - Guest names, client IDs, track titles, artist names, and cover URLs are sanitized before storage/display.
 - PassTheAux does not bypass DRM or download audio; it sends queue and playback commands through TidaLuna/Tidalfast.
 

@@ -10,6 +10,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::config::TrustedProxyHeader;
 use crate::protocol::Track;
 use crate::state::{AppState, EnqueueError};
 use crate::tidal::TidalClient;
@@ -75,31 +76,35 @@ struct ErrorBody {
     error: String,
 }
 
-pub fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy: bool) -> IpAddr {
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    trust_proxy: bool,
+    trusted_proxy_header: Option<TrustedProxyHeader>,
+    trusted_proxy_hops: usize,
+) -> IpAddr {
     if !trust_proxy {
         return peer.ip();
     }
 
-    if let Some(ip) = header_single_ip(headers, "cf-connecting-ip") {
-        return ip;
-    }
-    if let Some(ip) = header_single_ip(headers, "x-real-ip") {
-        return ip;
-    }
-    for value in headers.get_all("x-forwarded-for").iter().rev() {
-        if let Ok(raw) = value.to_str() {
-            // Use the rightmost valid IP appended by the immediate reverse proxy.
-            if let Some(ip) = raw
-                .rsplit(',')
-                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-                .next()
-            {
-                return ip;
-            }
+    let trusted_ip = match trusted_proxy_header {
+        Some(TrustedProxyHeader::CfConnectingIp) => header_single_ip(headers, "cf-connecting-ip"),
+        Some(TrustedProxyHeader::XRealIp) => header_single_ip(headers, "x-real-ip"),
+        Some(TrustedProxyHeader::XForwardedFor) => forwarded_ip(headers, trusted_proxy_hops),
+        None => None,
+    };
+    trusted_ip.unwrap_or_else(|| peer.ip())
+}
+
+fn forwarded_ip(headers: &HeaderMap, trusted_proxy_hops: usize) -> Option<IpAddr> {
+    let mut chain = Vec::new();
+    for value in headers.get_all("x-forwarded-for").iter() {
+        let raw = value.to_str().ok()?;
+        for part in raw.split(',') {
+            chain.push(part.trim().parse::<IpAddr>().ok()?);
         }
     }
-
-    peer.ip()
+    chain.iter().rev().nth(trusted_proxy_hops).copied()
 }
 
 fn header_single_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
@@ -234,7 +239,13 @@ pub async fn get_room(
     Query(params): Query<RoomQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers, peer, state.config.trust_proxy);
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
     if let Err(wait) = state.room_rl.check(client_ip, ROOM_RL_MAX, ROOM_RL_WINDOW) {
         return json_rate_limited(wait, format!("Too many requests. Try again in {wait}s."));
     }
@@ -255,7 +266,13 @@ pub async fn search(
     Query(params): Query<SearchQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers, peer, state.config.trust_proxy);
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
     if let Err(wait) = state
         .search_rl
         .check(client_ip, SEARCH_RL_MAX, SEARCH_RL_WINDOW)
@@ -386,7 +403,13 @@ pub async fn queue_add(
     State(state): State<Arc<AppState>>,
     Json(req): Json<QueueAddRequest>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers, peer, state.config.trust_proxy);
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
     if let Err(wait) = state
         .queue_add_rl
         .check(client_ip, QUEUE_ADD_RL_MAX, QUEUE_ADD_RL_WINDOW)
@@ -506,5 +529,83 @@ pub async fn queue_add(
             secs,
             format!("Slow down a bit — wait {secs}s before adding another track."),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn peer() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 8787))
+    }
+
+    #[test]
+    fn proxy_ip_uses_only_the_configured_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.1"));
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+
+        assert_eq!(
+            extract_client_ip(&headers, peer(), true, Some(TrustedProxyHeader::XRealIp), 0),
+            "198.51.100.2".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(&headers, peer(), true, None, 0),
+            peer().ip()
+        );
+    }
+
+    #[test]
+    fn forwarded_for_selects_from_the_right_by_trusted_hops() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.99, 198.51.100.7, 198.51.100.8"),
+        );
+
+        assert_eq!(
+            extract_client_ip(
+                &headers,
+                peer(),
+                true,
+                Some(TrustedProxyHeader::XForwardedFor),
+                1
+            ),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_or_short_forwarded_for_uses_peer_ip() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.7, not-an-ip"),
+        );
+
+        assert_eq!(
+            extract_client_ip(
+                &headers,
+                peer(),
+                true,
+                Some(TrustedProxyHeader::XForwardedFor),
+                1
+            ),
+            peer().ip()
+        );
+
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(
+            extract_client_ip(
+                &headers,
+                peer(),
+                true,
+                Some(TrustedProxyHeader::XForwardedFor),
+                1
+            ),
+            peer().ip()
+        );
     }
 }
