@@ -585,6 +585,7 @@
                             <LyricsPanel
                                 track={nowPlaying?.track ?? null}
                                 progressMs={displayProgressMs}
+                                seekRevision={nowPlaying?.seekRevision ?? 0}
                             />
                         </div>
                     {/if}

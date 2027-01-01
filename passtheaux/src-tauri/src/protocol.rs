@@ -243,6 +243,8 @@ pub struct NowPlaying {
     pub is_playing: bool,
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub seek_revision: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
