@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+argon2 = "0.5"
 axum = { version = "0.8", features = ["ws"] }
 dotenvy = "0.15"
 futures-util = { version = "0.3", features = ["sink"] }

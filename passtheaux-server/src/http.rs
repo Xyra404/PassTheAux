@@ -8,11 +8,14 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{error, warn};
 
+use crate::admin_auth::{
+    check_admin_origin, check_csrf_header, extract_session_cookie, ADMIN_SESSION_COOKIE,
+};
 use crate::config::TrustedProxyHeader;
 use crate::protocol::Track;
-use crate::state::{AppState, EnqueueError};
+use crate::state::{ip_rate_key, AppState, EnqueueError};
 use crate::tidal::TidalClient;
 
 const MAX_ROOM_CODE_LEN: usize = 16;
@@ -53,6 +56,23 @@ pub struct QueueAddRequest {
     pub duration_ms: Option<u64>,
     pub added_by: Option<String>,
     pub client_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminQueueAddRequest {
+    pub track_id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub cover_url: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub added_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminSearchQuery {
+    pub q: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -296,6 +316,304 @@ pub async fn search(
         );
     }
 
+    search_catalog(&state, &q).await
+}
+
+pub async fn admin_page(State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.admin_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Html(include_str!("../static/admin.html")).into_response()
+}
+
+pub async fn admin_session(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.admin_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let identity = extract_session_cookie(&headers, ADMIN_SESSION_COOKIE)
+        .and_then(|token| state.admin_auth.validate_session(&token));
+    match identity {
+        Some(identity) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "username": identity.username })),
+        )
+            .into_response(),
+        None => json_error(StatusCode::UNAUTHORIZED, "Session expired. Sign in again."),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminLoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn admin_login(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AdminLoginRequest>,
+) -> Response {
+    if !state.config.admin_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_admin_origin(&headers, &state.config) || !check_csrf_header(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "Admin request rejected.");
+    }
+
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
+    if let Err(wait) = state
+        .admin_login_rl
+        .check(client_ip, 8, Duration::from_secs(300))
+    {
+        return json_rate_limited(wait, "Too many sign-in attempts. Try again later.");
+    }
+    let global_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    if let Err(wait) = state
+        .admin_login_global_rl
+        .check(global_ip, 10, Duration::from_secs(60))
+    {
+        return json_rate_limited(wait, "Admin sign-in is temporarily rate-limited.");
+    }
+    let hash_permit = match state.admin_login_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return json_rate_limited(2, "Admin sign-in is temporarily rate-limited.");
+        }
+    };
+
+    match state
+        .admin_auth
+        .verify_credentials(&req.username, &req.password, hash_permit)
+        .await
+    {
+        Ok(true) => {
+            let (token, _) = state.admin_auth.create_session(&req.username);
+            let Some(cookie) =
+                admin_session_cookie(&state, &token, state.config.admin_session_ttl_secs)
+            else {
+                error!("could not construct admin session cookie");
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not create an admin session.",
+                );
+            };
+            let mut response =
+                (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+            response.headers_mut().insert(header::SET_COOKIE, cookie);
+            response
+        }
+        Ok(false) => json_error(StatusCode::UNAUTHORIZED, "Invalid username or password."),
+        Err(err) => {
+            error!(error = %err, "admin credential verification failed");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify admin credentials.",
+            )
+        }
+    }
+}
+
+pub async fn admin_logout(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.admin_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_admin_origin(&headers, &state.config) || !check_csrf_header(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "Admin request rejected.");
+    }
+
+    if let Some(token) = extract_session_cookie(&headers, ADMIN_SESSION_COOKIE) {
+        if let Some(session_hash) = state.admin_auth.revoke_session(&token) {
+            state.kick_admin_session(session_hash, "Signed out.").await;
+        }
+    }
+    let Some(cookie) = admin_session_cookie(&state, "", 0) else {
+        error!("could not construct cleared admin session cookie");
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not clear the admin session.",
+        );
+    };
+    let mut response = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+fn admin_session_cookie(state: &AppState, token: &str, max_age: u64) -> Option<HeaderValue> {
+    let secure = if state.config.public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{ADMIN_SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+    ))
+    .ok()
+}
+
+pub async fn admin_search(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(params): Query<AdminSearchQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !state.config.admin_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if extract_session_cookie(&headers, ADMIN_SESSION_COOKIE)
+        .and_then(|token| state.admin_auth.validate_session(&token))
+        .is_none()
+    {
+        return json_error(StatusCode::UNAUTHORIZED, "Session expired. Sign in again.");
+    }
+
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
+    if let Err(wait) = state
+        .admin_api_rl
+        .check(client_ip, 120, Duration::from_secs(60))
+    {
+        return json_rate_limited(wait, format!("Too many requests. Try again in {wait}s."));
+    }
+
+    let q = sanitize_text(&params.q, MAX_QUERY_CHARS + 1);
+    if q.chars().count() > MAX_QUERY_CHARS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Search query must be {MAX_QUERY_CHARS} characters or fewer."),
+        );
+    }
+    search_catalog(&state, &q).await
+}
+
+pub async fn admin_queue_add(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AdminQueueAddRequest>,
+) -> Response {
+    if !state.config.admin_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if extract_session_cookie(&headers, ADMIN_SESSION_COOKIE)
+        .and_then(|token| state.admin_auth.validate_session(&token))
+        .is_none()
+    {
+        return json_error(StatusCode::UNAUTHORIZED, "Session expired. Sign in again.");
+    }
+    if !check_admin_origin(&headers, &state.config) || !check_csrf_header(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "Admin request rejected.");
+    }
+
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
+    if let Err(wait) = state
+        .admin_api_rl
+        .check(client_ip, 120, Duration::from_secs(60))
+    {
+        return json_rate_limited(wait, format!("Too many requests. Try again in {wait}s."));
+    }
+
+    let Some(track_id) =
+        TidalClient::parse_track_id(&req.track_id).or_else(|| sanitize_track_id(&req.track_id))
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid Tidal track ID.");
+    };
+    {
+        let store = state.store.read().await;
+        if store.bridge.is_none() {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Host Tidal player is currently offline.",
+            );
+        }
+        if store.queue.len() >= store.max_queue_len {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("The queue is full ({} tracks max).", store.max_queue_len),
+            );
+        }
+        if store.queue.iter().any(|queued| queued.track_id == track_id) {
+            return json_error(StatusCode::CONFLICT, "That track is already in the queue.");
+        }
+    }
+
+    let mut track = if state.tidal.is_configured() {
+        match state.tidal.get_track(&track_id).await {
+            Ok(track) => sanitize_track(track),
+            Err(err) => {
+                warn!(track_id = %track_id, error = %err, "Tidal track verification failed during admin_queue_add");
+                fallback_track(&track_id)
+            }
+        }
+    } else {
+        sanitize_track(Track {
+            track_id: track_id.clone(),
+            title: req
+                .title
+                .unwrap_or_else(|| format!("Tidal Track #{track_id}")),
+            artist: req.artist.unwrap_or_else(|| "Unknown Artist".to_string()),
+            album: req.album,
+            cover_url: req.cover_url,
+            duration_ms: req.duration_ms.unwrap_or(0),
+            added_by: None,
+            queue_item_id: None,
+        })
+    };
+    track.added_by = Some(
+        req.added_by
+            .as_deref()
+            .map(|name| sanitize_text(name, MAX_NAME_CHARS))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Admin".to_string()),
+    );
+
+    match state.enqueue_track_as_admin(track).await {
+        Ok(track) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "track": track })),
+        )
+            .into_response(),
+        Err(EnqueueError::BridgeOffline) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Host Tidal player is currently offline.",
+        ),
+        Err(EnqueueError::QueueFull(max)) => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("The queue is full ({max} tracks max)."),
+        ),
+        Err(EnqueueError::Duplicate) => {
+            json_error(StatusCode::CONFLICT, "That track is already in the queue.")
+        }
+        Err(EnqueueError::Banned) => {
+            json_error(StatusCode::FORBIDDEN, "This track cannot be added.")
+        }
+        Err(EnqueueError::InvalidRoom | EnqueueError::Locked | EnqueueError::RateLimited(_)) => {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unexpected admin queue validation failure.",
+            )
+        }
+    }
+}
+
+async fn search_catalog(state: &AppState, q: &str) -> Response {
     let configured = state.tidal.is_configured();
     if q.is_empty() {
         return (
@@ -309,28 +627,27 @@ pub async fn search(
             .into_response();
     }
 
-    if let Some(track_id) = TidalClient::parse_track_id(&q) {
+    if let Some(track_id) = TidalClient::parse_track_id(q) {
         if configured {
             let cache_key = format!("id:{track_id}");
             if let Some(cached) = state.search_cache.get(&cache_key) {
                 return (StatusCode::OK, Json(cached)).into_response();
             }
-
-            match state.tidal.get_track(&track_id).await {
+            return match state.tidal.get_track(&track_id).await {
                 Ok(track) => {
                     let body = SearchResponse {
                         results: vec![sanitize_track(track)],
                         search_configured: true,
                         message: None,
                     };
-                    if let Ok(val) = serde_json::to_value(&body) {
-                        state.search_cache.set(&cache_key, val);
+                    if let Ok(value) = serde_json::to_value(&body) {
+                        state.search_cache.set(&cache_key, value);
                     }
-                    return (StatusCode::OK, Json(body)).into_response();
+                    (StatusCode::OK, Json(body)).into_response()
                 }
                 Err(err) => {
                     warn!(track_id = %track_id, error = %err, "Tidal track lookup failed");
-                    return (
+                    (
                         StatusCode::OK,
                         Json(SearchResponse {
                             results: vec![fallback_track(&track_id)],
@@ -340,11 +657,10 @@ pub async fn search(
                             ),
                         }),
                     )
-                        .into_response();
+                        .into_response()
                 }
-            }
+            };
         }
-
         return (
             StatusCode::OK,
             Json(SearchResponse {
@@ -375,16 +691,15 @@ pub async fn search(
     if let Some(cached) = state.search_cache.get(&cache_key) {
         return (StatusCode::OK, Json(cached)).into_response();
     }
-
-    match state.tidal.search_tracks(&q).await {
+    match state.tidal.search_tracks(q).await {
         Ok(results) => {
             let body = SearchResponse {
                 results: results.into_iter().map(sanitize_track).collect(),
                 search_configured: true,
                 message: None,
             };
-            if let Ok(val) = serde_json::to_value(&body) {
-                state.search_cache.set(&cache_key, val);
+            if let Ok(value) = serde_json::to_value(&body) {
+                state.search_cache.set(&cache_key, value);
             }
             (StatusCode::OK, Json(body)).into_response()
         }
@@ -428,35 +743,6 @@ pub async fn queue_add(
         return json_error(StatusCode::BAD_REQUEST, "Invalid Tidal track ID.");
     };
 
-    // Pre-check room state before triggering outbound Tidal metadata lookups.
-    {
-        let store = state.store.read().await;
-        if store.room_code.as_deref() != Some(room_code.as_str()) {
-            return json_error(StatusCode::NOT_FOUND, "Invalid or expired room code.");
-        }
-        if store.locked {
-            return json_error(StatusCode::FORBIDDEN, "The host locked the queue.");
-        }
-        if store.bridge.is_none() {
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Host Tidal player is currently offline.",
-            );
-        }
-        if store.queue.len() >= state.config.max_queue_len {
-            return json_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "The queue is full ({} tracks max).",
-                    state.config.max_queue_len
-                ),
-            );
-        }
-        if store.queue.iter().any(|t| t.track_id == track_id) {
-            return json_error(StatusCode::CONFLICT, "That track is already in the queue.");
-        }
-    }
-
     let added_by = req
         .added_by
         .as_deref()
@@ -470,6 +756,37 @@ pub async fn queue_add(
         .map(|s| sanitize_text(s, MAX_CLIENT_ID_CHARS))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("name:{added_by}"));
+
+    // Pre-check room state before triggering outbound Tidal metadata lookups.
+    {
+        let store = state.store.read().await;
+        if store.room_code.as_deref() != Some(room_code.as_str()) {
+            return json_error(StatusCode::NOT_FOUND, "Invalid or expired room code.");
+        }
+        if store.locked {
+            return json_error(StatusCode::FORBIDDEN, "The host locked the queue.");
+        }
+        if store.banned_ips.contains(&ip_rate_key(client_ip))
+            || store.banned_clients.contains(&client_key)
+        {
+            return json_error(StatusCode::FORBIDDEN, "You are banned from this room.");
+        }
+        if store.bridge.is_none() {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Host Tidal player is currently offline.",
+            );
+        }
+        if store.queue.len() >= store.max_queue_len {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("The queue is full ({} tracks max).", store.max_queue_len),
+            );
+        }
+        if store.queue.iter().any(|t| t.track_id == track_id) {
+            return json_error(StatusCode::CONFLICT, "That track is already in the queue.");
+        }
+    }
 
     let mut track = if state.tidal.is_configured() {
         match state.tidal.get_track(&track_id).await {
@@ -521,6 +838,9 @@ pub async fn queue_add(
         ),
         Err(EnqueueError::Duplicate) => {
             json_error(StatusCode::CONFLICT, "That track is already in the queue.")
+        }
+        Err(EnqueueError::Banned) => {
+            json_error(StatusCode::FORBIDDEN, "You are banned from this room.")
         }
         Err(EnqueueError::RateLimited(secs)) => json_rate_limited(
             secs,

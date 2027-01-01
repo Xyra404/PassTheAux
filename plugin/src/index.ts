@@ -202,6 +202,19 @@ const client = new BridgeWsClient(currentConfig, {
                 runPlaybackAction("cmd_set_volume", () => adapter.setVolume(msg.volume));
                 break;
 
+            case "cmd_set_muted":
+                if (typeof msg.muted !== "boolean") {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_set_muted",
+                        ok: false,
+                        error: "Invalid mute state."
+                    });
+                    break;
+                }
+                runPlaybackAction("cmd_set_muted", () => adapter.setMuted(msg.muted));
+                break;
+
             case "cmd_toggle_mute":
                 runPlaybackAction("cmd_toggle_mute", () => adapter.toggleMute());
                 break;
@@ -217,6 +230,19 @@ const client = new BridgeWsClient(currentConfig, {
                     break;
                 }
                 runPlaybackAction("cmd_set_shuffle", () => adapter.setShuffle(msg.enabled));
+                break;
+
+            case "cmd_set_repeat":
+                if (msg.mode !== "off" && msg.mode !== "all" && msg.mode !== "one") {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_set_repeat",
+                        ok: false,
+                        error: "Invalid repeat mode."
+                    });
+                    break;
+                }
+                runPlaybackAction("cmd_set_repeat", () => adapter.setRepeatMode(msg.mode));
                 break;
 
             case "cmd_set_repeat_mode":
@@ -261,6 +287,39 @@ const client = new BridgeWsClient(currentConfig, {
                                 type: "ack",
                                 action: "cmd_play_now",
                                 queueItemId: msg.queueItemId,
+                                ok: false,
+                                error: formatAckError(err)
+                            });
+                        }
+                    }
+                });
+                break;
+
+            case "cmd_play_track":
+                if (!isValidTrackId(msg.trackId)) {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_play_track",
+                        ok: false,
+                        error: "Invalid track ID."
+                    });
+                    break;
+                }
+                enqueueSerial(async () => {
+                    try {
+                        await Promise.resolve(adapter.playTrack(msg.trackId));
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_play_track",
+                                ok: true
+                            });
+                        }
+                    } catch (err) {
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_play_track",
                                 ok: false,
                                 error: formatAckError(err)
                             });

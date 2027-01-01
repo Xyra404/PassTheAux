@@ -1,16 +1,19 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, RwLock, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::admin_auth::AdminAuth;
 use crate::config::Config;
-use crate::protocol::{NowPlaying, PlayerState, RoomState, ServerMessage, Track};
+use crate::protocol::{
+    AdminSettings, AdminState, GuestInfo, NowPlaying, PlayerState, RoomState, ServerMessage, Track,
+};
 use crate::tidal::TidalClient;
 
 // Excludes visually ambiguous characters (0, O, 1, I, L)
@@ -18,6 +21,7 @@ const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 6;
 
 const MAX_GUESTS_PER_IP: usize = 16;
+const MAX_BANS: usize = 512;
 const MAX_CLIENT_RATE_KEYS: usize = 2048;
 const MAX_IP_RATE_KEYS: usize = 2048;
 const IP_ADD_BURST_LIMIT: usize = 5;
@@ -57,6 +61,11 @@ pub struct GuestEntry {
     pub ip_key: Option<IpAddr>,
 }
 
+pub struct AdminEntry {
+    pub tx: Tx,
+    pub session_hash: [u8; 32],
+}
+
 #[derive(Default)]
 pub struct RoomStore {
     pub room_code: Option<String>,
@@ -69,8 +78,13 @@ pub struct RoomStore {
     pub pending_play_now: HashMap<String, String>,
     pub pending_reorders: HashMap<String, Vec<String>>,
     pub hosts: HashMap<u64, Tx>,
+    pub admins: HashMap<u64, AdminEntry>,
     pub bridge: Option<(u64, Tx)>,
     pub guests: HashMap<u64, GuestEntry>,
+    pub max_queue_len: usize,
+    pub add_cooldown_secs: u64,
+    pub banned_ips: BTreeSet<IpAddr>,
+    pub banned_clients: BTreeSet<String>,
     pub last_add_by_client: HashMap<String, Instant>,
     pub add_times_by_ip: HashMap<IpAddr, VecDeque<Instant>>,
 }
@@ -82,6 +96,7 @@ pub enum EnqueueError {
     BridgeOffline,
     QueueFull(usize),
     Duplicate,
+    Banned,
     RateLimited(u64),
 }
 
@@ -90,6 +105,7 @@ pub enum GuestRejectReason {
     InvalidRoom,
     ServerFull,
     TooManyFromIp,
+    Banned,
 }
 
 pub struct IpRateLimiter {
@@ -270,20 +286,38 @@ pub struct AppState {
     pub search_rl: IpRateLimiter,
     pub queue_add_rl: IpRateLimiter,
     pub ws_upgrade_rl: IpRateLimiter,
+    pub admin_login_rl: IpRateLimiter,
+    pub admin_login_global_rl: IpRateLimiter,
+    pub admin_api_rl: IpRateLimiter,
+    pub admin_login_slots: std::sync::Arc<Semaphore>,
+    pub admin_auth: AdminAuth,
     pub search_cache: SearchCache,
     next_conn_id: AtomicU64,
 }
 
 impl AppState {
     pub fn new(config: Config, tidal: TidalClient) -> Self {
+        let admin_auth = AdminAuth::new(
+            config.admin_username.clone(),
+            config.admin_password_hash.clone(),
+            config.admin_session_ttl_secs,
+        );
+        let mut store = RoomStore::default();
+        store.max_queue_len = config.max_queue_len;
+        store.add_cooldown_secs = config.add_cooldown_secs;
         Self {
             config,
             tidal,
-            store: RwLock::new(RoomStore::default()),
+            store: RwLock::new(store),
             room_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
             search_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
             queue_add_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
             ws_upgrade_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            admin_login_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            admin_login_global_rl: IpRateLimiter::new(1),
+            admin_api_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            admin_login_slots: std::sync::Arc::new(Semaphore::new(2)),
+            admin_auth,
             search_cache: SearchCache::new(SEARCH_CACHE_MAX_ENTRIES, SEARCH_CACHE_TTL),
             next_conn_id: AtomicU64::new(1),
         }
@@ -306,6 +340,32 @@ impl AppState {
         }
     }
 
+    pub fn build_admin_state(store: &RoomStore) -> AdminState {
+        let mut guests: Vec<_> = store
+            .guests
+            .iter()
+            .map(|(conn_id, guest)| GuestInfo {
+                conn_id: *conn_id,
+                name: guest.name.clone(),
+                ip: guest.ip_key.map(|ip| ip.to_string()),
+                client_id: guest.client_id.clone(),
+            })
+            .collect();
+        guests.sort_by_key(|guest| guest.conn_id);
+
+        AdminState {
+            room: Self::build_room_state(store),
+            host_count: store.hosts.len(),
+            settings: AdminSettings {
+                max_queue_len: store.max_queue_len,
+                add_cooldown_secs: store.add_cooldown_secs,
+            },
+            guests,
+            banned_ips: store.banned_ips.iter().map(ToString::to_string).collect(),
+            banned_clients: store.banned_clients.iter().cloned().collect(),
+        }
+    }
+
     pub fn make_join_url(&self, code: &str) -> String {
         format!("{}/join?room={code}", self.config.public_base_url)
     }
@@ -317,6 +377,16 @@ impl AppState {
                 CODE_ALPHABET[idx] as char
             })
             .collect()
+    }
+
+    fn broadcast_admins_locked(store: &mut RoomStore) {
+        let payload = ServerMessage::AdminSync {
+            state: Self::build_admin_state(store),
+        }
+        .to_json();
+        store
+            .admins
+            .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
     }
 
     fn broadcast_locked(store: &mut RoomStore) {
@@ -331,6 +401,7 @@ impl AppState {
         store
             .guests
             .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
+        Self::broadcast_admins_locked(store);
     }
 
     fn restore_pending_removals_locked(store: &mut RoomStore) {
@@ -379,6 +450,19 @@ impl AppState {
         store
             .hosts
             .retain(|_, tx| tx.send(WsOut::Text(payload.clone())).is_ok());
+        store
+            .admins
+            .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
+    }
+
+    fn send_error_to_admins_locked(store: &mut RoomStore, message: &str) {
+        let payload = ServerMessage::Error {
+            message: message.to_string(),
+        }
+        .to_json();
+        store
+            .admins
+            .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
     }
 
     fn kick_all_guests_locked(store: &mut RoomStore, reason: &str) {
@@ -428,12 +512,72 @@ impl AppState {
         let _ = tx.send(WsOut::Text(payload));
         store.hosts.insert(conn_id, tx);
         info!(conn_id, host_count = store.hosts.len(), "host connected");
+        Self::broadcast_admins_locked(&mut store);
     }
 
     pub async fn unregister_host(&self, conn_id: u64) {
         let mut store = self.store.write().await;
         store.hosts.remove(&conn_id);
         info!(conn_id, host_count = store.hosts.len(), "host disconnected");
+        Self::broadcast_admins_locked(&mut store);
+    }
+
+    pub async fn register_admin(&self, conn_id: u64, session_hash: [u8; 32], tx: Tx) {
+        let mut store = self.store.write().await;
+        store.admins.insert(
+            conn_id,
+            AdminEntry {
+                tx: tx.clone(),
+                session_hash,
+            },
+        );
+        let payload = ServerMessage::AdminSync {
+            state: Self::build_admin_state(&store),
+        }
+        .to_json();
+        let _ = tx.send(WsOut::Text(payload));
+    }
+
+    pub async fn send_admin_sync(&self, conn_id: u64) {
+        let store = self.store.read().await;
+        if let Some(admin) = store.admins.get(&conn_id) {
+            let payload = ServerMessage::AdminSync {
+                state: Self::build_admin_state(&store),
+            }
+            .to_json();
+            let _ = admin.tx.send(WsOut::Text(payload));
+        }
+    }
+
+    pub async fn unregister_admin(&self, conn_id: u64) {
+        self.store.write().await.admins.remove(&conn_id);
+    }
+
+    pub async fn kick_admin_session(&self, session_hash: [u8; 32], reason: &str) {
+        let mut store = self.store.write().await;
+        store.admins.retain(|_, entry| {
+            if entry.session_hash == session_hash {
+                let _ = entry.tx.send(WsOut::Close(reason.to_string()));
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub async fn cleanup_expired_admin_sessions(&self) {
+        for session_hash in self.admin_auth.drain_expired_sessions() {
+            self.kick_admin_session(session_hash, "Session expired. Sign in again.")
+                .await;
+        }
+    }
+
+    pub async fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        self.store
+            .read()
+            .await
+            .banned_ips
+            .contains(&ip_rate_key(ip))
     }
 
     pub async fn register_bridge(&self, conn_id: u64, tx: Tx) {
@@ -477,6 +621,9 @@ impl AppState {
 
         if normalized.is_empty() || store.room_code.as_deref() != Some(normalized.as_str()) {
             return Err(GuestRejectReason::InvalidRoom);
+        }
+        if ip_key.is_some_and(|key| store.banned_ips.contains(&key)) {
+            return Err(GuestRejectReason::Banned);
         }
         if store.guests.len() >= self.config.max_guests {
             warn!(
@@ -522,13 +669,27 @@ impl AppState {
         client_id: Option<String>,
     ) {
         let mut store = self.store.write().await;
+        let client_id = client_id
+            .map(|s| sanitize_text(&s, 64))
+            .filter(|s| !s.is_empty());
+        if client_id
+            .as_ref()
+            .is_some_and(|id| store.banned_clients.contains(id))
+        {
+            if let Some(entry) = store.guests.remove(&conn_id) {
+                let _ = entry.tx.send(WsOut::Close(
+                    "You have been banned from this room.".to_string(),
+                ));
+                Self::broadcast_locked(&mut store);
+            }
+            return;
+        }
         if let Some(entry) = store.guests.get_mut(&conn_id) {
             entry.name = name
                 .map(|s| sanitize_text(&s, 32))
                 .filter(|s| !s.is_empty());
-            entry.client_id = client_id
-                .map(|s| sanitize_text(&s, 64))
-                .filter(|s| !s.is_empty());
+            entry.client_id = client_id;
+            Self::broadcast_admins_locked(&mut store);
         }
     }
 
@@ -544,12 +705,126 @@ impl AppState {
         }
     }
 
-    pub async fn send_to_hosts(&self, msg: &ServerMessage) {
+    pub async fn kick_guest(&self, conn_id: u64) {
+        let mut store = self.store.write().await;
+        if let Some(entry) = store.guests.remove(&conn_id) {
+            let _ = entry
+                .tx
+                .send(WsOut::Close("You were removed by the host.".to_string()));
+            Self::broadcast_locked(&mut store);
+        } else {
+            Self::send_error_to_admins_locked(&mut store, "Guest is no longer connected.");
+        }
+    }
+
+    pub async fn ban_guest(&self, conn_id: u64) {
+        let mut store = self.store.write().await;
+        let Some(target) = store.guests.get(&conn_id) else {
+            Self::send_error_to_admins_locked(&mut store, "Guest is no longer connected.");
+            return;
+        };
+        let ip_key = target.ip_key;
+        let client_id = target.client_id.clone();
+        let needs_ip = ip_key.is_some_and(|ip| !store.banned_ips.contains(&ip));
+        let needs_client = client_id
+            .as_ref()
+            .is_some_and(|id| !store.banned_clients.contains(id));
+        if (needs_ip && store.banned_ips.len() >= MAX_BANS)
+            || (needs_client && store.banned_clients.len() >= MAX_BANS)
+        {
+            Self::send_error_to_admins_locked(&mut store, "Ban list is full.");
+            return;
+        }
+
+        if let Some(ip) = ip_key {
+            store.banned_ips.insert(ip_rate_key(ip));
+        }
+        if let Some(client_id) = &client_id {
+            store.banned_clients.insert(client_id.clone());
+        }
+
+        let matching_ids: Vec<_> = store
+            .guests
+            .iter()
+            .filter_map(|(id, guest)| {
+                let matches_ip = ip_key.is_some() && guest.ip_key == ip_key;
+                let matches_client = client_id
+                    .as_ref()
+                    .is_some_and(|target_id| guest.client_id.as_ref() == Some(target_id));
+                (matches_ip || matches_client || *id == conn_id).then_some(*id)
+            })
+            .collect();
+        for id in matching_ids {
+            if let Some(guest) = store.guests.remove(&id) {
+                let _ = guest.tx.send(WsOut::Close(
+                    "You have been banned from this room.".to_string(),
+                ));
+            }
+        }
+        if ip_key.is_none() && client_id.is_none() {
+            Self::send_error_to_admins_locked(
+                &mut store,
+                "Guest was disconnected but has no IP or client ID to ban.",
+            );
+        }
+        Self::broadcast_locked(&mut store);
+    }
+
+    pub async fn unban_ip(&self, raw_ip: &str) {
+        let Ok(ip) = raw_ip.trim().parse::<IpAddr>() else {
+            let mut store = self.store.write().await;
+            Self::send_error_to_admins_locked(&mut store, "Invalid IP address.");
+            return;
+        };
+        let mut store = self.store.write().await;
+        store.banned_ips.remove(&ip_rate_key(ip));
+        Self::broadcast_admins_locked(&mut store);
+    }
+
+    pub async fn unban_client(&self, client_id: &str) {
+        let client_id = sanitize_text(client_id, 64);
+        if client_id.is_empty() {
+            let mut store = self.store.write().await;
+            Self::send_error_to_admins_locked(&mut store, "Invalid client ID.");
+            return;
+        }
+        let mut store = self.store.write().await;
+        store.banned_clients.remove(&client_id);
+        Self::broadcast_admins_locked(&mut store);
+    }
+
+    pub async fn update_limits(&self, max_queue_len: usize, add_cooldown_secs: u64) {
+        if !(1..=500).contains(&max_queue_len) || add_cooldown_secs > 300 {
+            self.send_to_admins(&ServerMessage::Error {
+                message: "Queue limit must be 1..=500 and add cooldown must be 0..=300 seconds."
+                    .to_string(),
+            })
+            .await;
+            return;
+        }
+        let mut store = self.store.write().await;
+        store.max_queue_len = max_queue_len;
+        store.add_cooldown_secs = add_cooldown_secs;
+        Self::broadcast_admins_locked(&mut store);
+    }
+
+    pub async fn send_to_admins(&self, msg: &ServerMessage) {
+        let payload = msg.to_json();
+        let mut store = self.store.write().await;
+        store
+            .admins
+            .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
+    }
+
+    pub async fn send_to_hosts_and_admins(&self, msg: &ServerMessage) {
         let payload = msg.to_json();
         let mut store = self.store.write().await;
         store
             .hosts
             .retain(|_, tx| tx.send(WsOut::Text(payload.clone())).is_ok());
+        store
+            .admins
+            .retain(|_, entry| entry.tx.send(WsOut::Text(payload.clone())).is_ok());
     }
 
     pub async fn send_to_bridge(&self, msg: &ServerMessage) -> bool {
@@ -890,6 +1165,28 @@ impl AppState {
         Self::broadcast_locked(&mut store);
     }
 
+    pub async fn play_track(&self, track_id: &str) {
+        let mut store = self.store.write().await;
+        let Some(bridge_tx) = store.bridge.as_ref().map(|(_, tx)| tx.clone()) else {
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is not connected.".to_string(),
+            );
+            return;
+        };
+        let message = ServerMessage::CmdPlayTrack {
+            track_id: track_id.to_string(),
+        }
+        .to_json();
+        if bridge_tx.send(WsOut::Text(message)).is_err() {
+            Self::handle_bridge_lost_locked(&mut store);
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is not connected.".to_string(),
+            );
+        }
+    }
+
     pub async fn handle_bridge_ack(
         &self,
         action: &str,
@@ -1031,6 +1328,43 @@ impl AppState {
             .await
     }
 
+    pub async fn enqueue_track_as_admin(&self, mut track: Track) -> Result<Track, EnqueueError> {
+        let mut store = self.store.write().await;
+        if store.bridge.is_none() {
+            return Err(EnqueueError::BridgeOffline);
+        }
+        if store.queue.len() >= store.max_queue_len {
+            return Err(EnqueueError::QueueFull(store.max_queue_len));
+        }
+        if store
+            .queue
+            .iter()
+            .any(|queued| queued.track_id == track.track_id)
+        {
+            return Err(EnqueueError::Duplicate);
+        }
+
+        let queue_item_id = Uuid::new_v4().to_string();
+        track.queue_item_id = Some(queue_item_id.clone());
+        let message = ServerMessage::CmdQueueAdd {
+            track_id: track.track_id.clone(),
+            queue_item_id,
+        }
+        .to_json();
+        let bridge_sent = store
+            .bridge
+            .as_ref()
+            .is_some_and(|(_, tx)| tx.send(WsOut::Text(message)).is_ok());
+        if !bridge_sent {
+            Self::handle_bridge_lost_locked(&mut store);
+            return Err(EnqueueError::BridgeOffline);
+        }
+
+        store.queue.push(track.clone());
+        Self::broadcast_locked(&mut store);
+        Ok(track)
+    }
+
     async fn enqueue_track_inner(
         &self,
         room_code: &str,
@@ -1043,7 +1377,7 @@ impl AppState {
         let clean_client_key = sanitize_text(client_key, 64);
         let effective_client_key = match ip_key {
             Some(ip) => format!("{ip}|{clean_client_key}"),
-            None => clean_client_key,
+            None => clean_client_key.clone(),
         };
 
         let mut store = self.store.write().await;
@@ -1054,11 +1388,16 @@ impl AppState {
         if store.locked {
             return Err(EnqueueError::Locked);
         }
+        if ip_key.is_some_and(|ip| store.banned_ips.contains(&ip))
+            || store.banned_clients.contains(&clean_client_key)
+        {
+            return Err(EnqueueError::Banned);
+        }
         if store.bridge.is_none() {
             return Err(EnqueueError::BridgeOffline);
         }
-        if store.queue.len() >= self.config.max_queue_len {
-            return Err(EnqueueError::QueueFull(self.config.max_queue_len));
+        if store.queue.len() >= store.max_queue_len {
+            return Err(EnqueueError::QueueFull(store.max_queue_len));
         }
         if store.queue.iter().any(|t| t.track_id == track.track_id) {
             return Err(EnqueueError::Duplicate);
@@ -1087,7 +1426,7 @@ impl AppState {
             }
         }
 
-        let cooldown = Duration::from_secs(self.config.add_cooldown_secs);
+        let cooldown = Duration::from_secs(store.add_cooldown_secs);
         if cooldown > Duration::ZERO {
             if let Some(prev) = store.last_add_by_client.get(&effective_client_key) {
                 let elapsed = now.saturating_duration_since(*prev);
@@ -1171,7 +1510,11 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_updated_at_ms, server_now_ms, AppState, RoomStore, Track, Tx, WsOut};
+    use std::net::IpAddr;
+
+    use super::{
+        ip_rate_key, normalize_updated_at_ms, server_now_ms, AppState, RoomStore, Track, Tx, WsOut,
+    };
     use crate::config::Config;
     use crate::tidal::TidalClient;
     use tokio::sync::mpsc;
@@ -1205,12 +1548,32 @@ mod tests {
             tidal_country_code: "FR".to_string(),
             max_queue_len: 50,
             add_cooldown_secs: 2,
+            admin_username: None,
+            admin_password_hash: None,
+            admin_session_ttl_secs: 86_400,
         };
         AppState::new(config, TidalClient::new(None, None, "FR".to_string()))
     }
 
     fn connected_bridge() -> (Tx, mpsc::UnboundedReceiver<WsOut>) {
         mpsc::unbounded_channel()
+    }
+
+    fn received_close(rx: &mut mpsc::UnboundedReceiver<WsOut>) -> bool {
+        while let Ok(message) = rx.try_recv() {
+            if matches!(message, WsOut::Close(_)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drain_messages(rx: &mut mpsc::UnboundedReceiver<WsOut>) -> Vec<WsOut> {
+        let mut messages = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            messages.push(message);
+        }
+        messages
     }
 
     #[test]
@@ -1345,5 +1708,184 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["c", "a", "b"]
         );
+    }
+
+    #[tokio::test]
+    async fn ban_guest_disconnects_ip_and_client_matches_and_unban_normalizes_ipv6() {
+        let state = state();
+        state.start_room().await;
+        let room_code = state.store.read().await.room_code.clone().unwrap();
+        let ip_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let ip_same_prefix: IpAddr = "2001:db8:1:2::99".parse().unwrap();
+        let ip_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let (tx_a, mut rx_a) = connected_bridge();
+        let (tx_b, mut rx_b) = connected_bridge();
+        let (tx_c, mut rx_c) = connected_bridge();
+
+        state
+            .register_guest_with_ip(10, &room_code, Some(ip_a), tx_a)
+            .await
+            .unwrap();
+        state
+            .register_guest_with_ip(11, &room_code, Some(ip_same_prefix), tx_b)
+            .await
+            .unwrap();
+        state
+            .register_guest_with_ip(12, &room_code, Some(ip_other), tx_c)
+            .await
+            .unwrap();
+        state
+            .update_guest_meta(10, Some("A".into()), Some("same-client".into()))
+            .await;
+        state
+            .update_guest_meta(12, Some("C".into()), Some("same-client".into()))
+            .await;
+
+        state.ban_guest(10).await;
+        let store = state.store.read().await;
+        assert!(store.guests.is_empty());
+        assert!(store.banned_ips.contains(&ip_rate_key(ip_a)));
+        assert!(store.banned_clients.contains("same-client"));
+        drop(store);
+
+        assert!(received_close(&mut rx_a));
+        assert!(received_close(&mut rx_b));
+        assert!(received_close(&mut rx_c));
+        assert!(state.is_ip_banned(ip_same_prefix).await);
+
+        state.unban_ip(&ip_same_prefix.to_string()).await;
+        assert!(!state.is_ip_banned(ip_a).await);
+        state.unban_client("same-client").await;
+        assert!(!state
+            .store
+            .read()
+            .await
+            .banned_clients
+            .contains("same-client"));
+    }
+
+    #[tokio::test]
+    async fn banned_ip_and_client_are_rejected_on_rejoin_and_join_metadata() {
+        let state = state();
+        state.start_room().await;
+        let room_code = state.store.read().await.room_code.clone().unwrap();
+        let ip: IpAddr = "198.51.100.5".parse().unwrap();
+        {
+            let mut store = state.store.write().await;
+            store.banned_ips.insert(ip_rate_key(ip));
+            store.banned_clients.insert("blocked-client".to_string());
+        }
+
+        let (tx, _) = connected_bridge();
+        assert!(matches!(
+            state
+                .register_guest_with_ip(1, &room_code, Some(ip), tx)
+                .await,
+            Err(super::GuestRejectReason::Banned)
+        ));
+
+        let (tx, mut rx) = connected_bridge();
+        state
+            .register_guest_with_ip(2, &room_code, Some("198.51.100.6".parse().unwrap()), tx)
+            .await
+            .unwrap();
+        state
+            .update_guest_meta(2, Some("Blocked".into()), Some("blocked-client".into()))
+            .await;
+        assert!(received_close(&mut rx));
+        assert!(!state.store.read().await.guests.contains_key(&2));
+    }
+
+    #[tokio::test]
+    async fn dynamic_limits_initialize_from_config_and_validate_updates() {
+        let state = state();
+        {
+            let store = state.store.read().await;
+            assert_eq!(store.max_queue_len, 50);
+            assert_eq!(store.add_cooldown_secs, 2);
+        }
+        state.update_limits(500, 0).await;
+        {
+            let store = state.store.read().await;
+            assert_eq!(store.max_queue_len, 500);
+            assert_eq!(store.add_cooldown_secs, 0);
+        }
+        state.update_limits(0, 301).await;
+        let store = state.store.read().await;
+        assert_eq!(store.max_queue_len, 500);
+        assert_eq!(store.add_cooldown_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn kick_guest_disconnects_without_banning() {
+        let state = state();
+        state.start_room().await;
+        let room_code = state.store.read().await.room_code.clone().unwrap();
+        let ip: IpAddr = "198.51.100.8".parse().unwrap();
+        let (tx, mut rx) = connected_bridge();
+        state
+            .register_guest_with_ip(4, &room_code, Some(ip), tx)
+            .await
+            .unwrap();
+
+        state.kick_guest(4).await;
+        assert!(received_close(&mut rx));
+        assert!(!state.is_ip_banned(ip).await);
+    }
+
+    #[tokio::test]
+    async fn admin_sync_includes_private_guest_details_but_is_never_sent_to_other_roles() {
+        let state = state();
+        state.start_room().await;
+        let room_code = state.store.read().await.room_code.clone().unwrap();
+        let (host_tx, mut host_rx) = connected_bridge();
+        let (guest_tx, mut guest_rx) = connected_bridge();
+        let (admin_tx, mut admin_rx) = connected_bridge();
+
+        state.register_host(1, host_tx).await;
+        state
+            .register_guest_with_ip(
+                2,
+                &room_code,
+                Some("198.51.100.10".parse().unwrap()),
+                guest_tx,
+            )
+            .await
+            .unwrap();
+        state
+            .update_guest_meta(2, Some("Alex".into()), Some("client-abc".into()))
+            .await;
+        state.register_admin(3, [7; 32], admin_tx).await;
+        state.set_locked(true).await;
+
+        let host_messages = drain_messages(&mut host_rx);
+        let guest_messages = drain_messages(&mut guest_rx);
+        let admin_messages = drain_messages(&mut admin_rx);
+        let only_state_sync = |messages: &[WsOut]| {
+            messages.iter().all(|message| match message {
+                WsOut::Text(text) => {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .and_then(|value| value["type"].as_str().map(str::to_string))
+                        .as_deref()
+                        == Some("state_sync")
+                }
+                WsOut::Close(_) => false,
+            })
+        };
+        assert!(only_state_sync(&host_messages));
+        assert!(only_state_sync(&guest_messages));
+        assert!(!admin_messages.is_empty());
+        assert!(admin_messages.iter().all(|message| match message {
+            WsOut::Text(text) => serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .is_some_and(|value| {
+                    value["type"] == "admin_sync"
+                        && value["state"]["guests"][0]["name"] == "Alex"
+                        && value["state"]["guests"][0]["clientId"] == "client-abc"
+                        && value["state"]["guests"][0]["ip"] == "198.51.100.10"
+                }),
+            WsOut::Close(_) => false,
+        }));
     }
 }

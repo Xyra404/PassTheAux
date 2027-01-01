@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt;
 
+use argon2::PasswordHash;
 use reqwest::Url;
 
 const MIN_TOKEN_LEN: usize = 32;
@@ -32,6 +33,9 @@ pub struct Config {
     pub tidal_country_code: String,
     pub max_queue_len: usize,
     pub add_cooldown_secs: u64,
+    pub admin_username: Option<String>,
+    pub admin_password_hash: Option<String>,
+    pub admin_session_ttl_secs: u64,
 }
 
 impl fmt::Debug for Config {
@@ -54,6 +58,12 @@ impl fmt::Debug for Config {
             .field("tidal_country_code", &self.tidal_country_code)
             .field("max_queue_len", &self.max_queue_len)
             .field("add_cooldown_secs", &self.add_cooldown_secs)
+            .field("admin_username", &self.admin_username)
+            .field(
+                "admin_password_hash",
+                &self.admin_password_hash.as_ref().map(|_| "<redacted>"),
+            )
+            .field("admin_session_ttl_secs", &self.admin_session_ttl_secs)
             .finish()
     }
 }
@@ -161,6 +171,45 @@ impl Config {
         let add_cooldown_secs =
             parse_bounded_u64_env("ADD_COOLDOWN_SECS", 2, 0, MAX_ALLOWED_COOLDOWN_SECS)?;
 
+        let admin_username = non_empty_env("ADMIN_USERNAME");
+        let admin_password_hash = non_empty_env("ADMIN_PASSWORD_HASH");
+        match (&admin_username, &admin_password_hash) {
+            (None, None) => {}
+            (Some(username), Some(password_hash)) => {
+                if username.chars().count() > 64
+                    || username
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(
+                        "ADMIN_USERNAME must be at most 64 characters and contain no whitespace or control characters"
+                            .to_string(),
+                    );
+                }
+                let parsed = PasswordHash::new(password_hash).map_err(|_| {
+                    "ADMIN_PASSWORD_HASH must be a valid Argon2id PHC hash".to_string()
+                })?;
+                if parsed.algorithm.as_str() != "argon2id"
+                    || parsed.version != Some(19)
+                    || parsed.hash.is_none()
+                    || !Self::has_secure_argon2_params(&parsed.params.to_string())
+                {
+                    return Err(
+                        "ADMIN_PASSWORD_HASH must use Argon2id v=19 with m>=19456, t>=2, and p>=1"
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {
+                return Err(
+                    "ADMIN_USERNAME and ADMIN_PASSWORD_HASH must both be set or both be empty"
+                        .to_string(),
+                );
+            }
+        }
+        let admin_session_ttl_secs =
+            parse_bounded_u64_env("ADMIN_SESSION_TTL_SECS", 86_400, 300, 604_800)?;
+
         Ok(Self {
             bind_addr,
             public_base_url,
@@ -176,13 +225,40 @@ impl Config {
             tidal_country_code,
             max_queue_len,
             add_cooldown_secs,
+            admin_username,
+            admin_password_hash,
+            admin_session_ttl_secs,
         })
+    }
+
+    pub fn admin_enabled(&self) -> bool {
+        self.admin_username.is_some() && self.admin_password_hash.is_some()
     }
 
     pub fn public_origin(&self) -> Option<String> {
         let url = Url::parse(&self.public_base_url).ok()?;
         let origin = url.origin();
         origin.is_tuple().then(|| origin.ascii_serialization())
+    }
+
+    fn has_secure_argon2_params(params: &str) -> bool {
+        let mut memory = None;
+        let mut iterations = None;
+        let mut parallelism = None;
+        for pair in params.split(',') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            match key {
+                "m" => memory = value.parse::<u32>().ok(),
+                "t" => iterations = value.parse::<u32>().ok(),
+                "p" => parallelism = value.parse::<u32>().ok(),
+                _ => {}
+            }
+        }
+        memory.is_some_and(|v| v >= 19_456)
+            && iterations.is_some_and(|v| v >= 2)
+            && parallelism.is_some_and(|v| v >= 1)
     }
 
     pub fn is_origin_allowed(&self, raw_origin: &str) -> bool {
@@ -334,4 +410,17 @@ fn parse_origin(raw: &str) -> Result<String, String> {
         return Err("must include a valid host".to_string());
     }
     Ok(origin.ascii_serialization())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn argon2id_policy_rejects_weak_cost_parameters() {
+        assert!(Config::has_secure_argon2_params("m=19456,t=2,p=1"));
+        assert!(!Config::has_secure_argon2_params("m=19455,t=2,p=1"));
+        assert!(!Config::has_secure_argon2_params("m=19456,t=1,p=1"));
+        assert!(!Config::has_secure_argon2_params("m=19456,t=2,p=0"));
+    }
 }
