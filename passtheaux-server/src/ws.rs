@@ -16,11 +16,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 
 use crate::http::extract_client_ip;
-use crate::protocol::{now_ms, BridgeEvent, GuestMessage, HostCommand, ServerMessage};
+use crate::protocol::{BridgeEvent, GuestMessage, HostCommand, ServerMessage};
 use crate::state::{ip_rate_key, AppState, GuestRejectReason, WsOut};
 
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
-const MAX_WS_WRITE_BUFFER_BYTES: usize = 512 * 1024;
+const MAX_WS_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -140,7 +140,13 @@ pub async fn ws_handler(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers, peer, state.config.trust_proxy);
+    let client_ip = extract_client_ip(
+        &headers,
+        peer,
+        state.config.trust_proxy,
+        state.config.trusted_proxy_header,
+        state.config.trusted_proxy_hops,
+    );
     if let Err(wait) = state
         .ws_upgrade_rl
         .check(client_ip, WS_UPGRADE_RL_MAX, WS_UPGRADE_RL_WINDOW)
@@ -372,6 +378,14 @@ async fn handle_bridge(
             }
         };
 
+        if !matches!(&msg, Message::Close(_)) {
+            preauth_frames += 1;
+            if preauth_frames > MAX_PREAUTH_MESSAGES {
+                let _ = tx.send(WsOut::Close("Bridge auth required.".to_string()));
+                break;
+            }
+        }
+
         match msg {
             Message::Text(text) => match serde_json::from_str::<BridgeEvent>(text.as_str()) {
                 Ok(BridgeEvent::Auth { token }) => {
@@ -387,30 +401,21 @@ async fn handle_bridge(
                     break;
                 }
                 Ok(BridgeEvent::Ping) => {
-                    preauth_frames += 1;
-                    if preauth_frames > MAX_PREAUTH_MESSAGES {
-                        let _ = tx.send(WsOut::Close("Bridge auth required.".to_string()));
-                        break;
-                    }
                     let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
                 }
                 Ok(_) => {
-                    preauth_frames += 1;
-                    if preauth_frames > MAX_PREAUTH_MESSAGES {
-                        let _ = tx.send(WsOut::Close("Bridge auth required.".to_string()));
-                        break;
-                    }
                     debug!(conn_id, "ignoring pre-auth bridge message");
                 }
                 Err(e) => {
-                    preauth_frames += 1;
                     warn!(conn_id, ip = %client_ip, error = %e, "invalid pre-auth bridge JSON");
-                    if preauth_frames > MAX_PREAUTH_MESSAGES {
-                        let _ = tx.send(WsOut::Close("Invalid pre-auth messages.".to_string()));
-                        break;
-                    }
                 }
             },
+            Message::Binary(_) => {
+                let _ = tx.send(WsOut::Close(
+                    "Binary frames are not supported before bridge authentication.".to_string(),
+                ));
+                break;
+            }
             Message::Close(_) => break,
             _ => {}
         }
@@ -444,19 +449,16 @@ async fn handle_bridge(
                 Ok(BridgeEvent::Ping) => {
                     let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
                 }
-                Ok(BridgeEvent::NowPlaying { mut now_playing }) => {
-                    if let Some(np) = now_playing.as_mut() {
-                        np.updated_at_ms = now_ms();
-                    }
+                Ok(BridgeEvent::NowPlaying { now_playing }) => {
                     state.update_now_playing(now_playing).await;
                 }
                 Ok(BridgeEvent::PlaybackState {
                     is_playing,
                     progress_ms,
-                    updated_at_ms: _,
+                    updated_at_ms,
                 }) => {
                     state
-                        .update_playback_state(is_playing, progress_ms, now_ms())
+                        .update_playback_state(is_playing, progress_ms, updated_at_ms)
                         .await;
                 }
                 Ok(BridgeEvent::Ack {

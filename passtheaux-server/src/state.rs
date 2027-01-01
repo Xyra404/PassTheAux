@@ -405,12 +405,6 @@ impl AppState {
         }
     }
 
-    pub async fn register_guest(&self, conn_id: u64, room_code: &str, tx: Tx) -> bool {
-        self.register_guest_with_ip(conn_id, room_code, None, tx)
-            .await
-            .is_ok()
-    }
-
     pub async fn register_guest_with_ip(
         &self,
         conn_id: u64,
@@ -762,16 +756,6 @@ impl AppState {
             .hosts
             .retain(|_, tx| tx.send(WsOut::Text(err_payload.clone())).is_ok());
         Self::broadcast_locked(&mut store);
-    }
-
-    pub async fn enqueue_track(
-        &self,
-        room_code: &str,
-        track: Track,
-        client_key: &str,
-    ) -> Result<Track, EnqueueError> {
-        self.enqueue_track_inner(room_code, track, client_key, None)
-            .await
     }
 
     pub async fn enqueue_track_with_ip(

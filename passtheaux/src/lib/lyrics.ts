@@ -67,8 +67,8 @@ function writeCache(key: string, value: LyricsResult): LyricsResult {
 export function cleanTrackTitle(title: string): string {
     let cleaned = title.trim();
     const suffixPatterns = [
-        /\s*\((?:feat\vert{}ft\vert{}featuring\vert{}remaster(?:ed)?\vert{}deluxe\vert{}bonus\vert{}explicit\vert{}radio edit\vert{}album version\vert{}single version\vert{}live\vert{}mono\vert{}stereo)[^)]*\)\s*$/i,
-        /\s*\[(?:feat\vert{}ft\vert{}featuring\vert{}remaster(?:ed)?\vert{}deluxe\vert{}bonus\vert{}explicit\vert{}radio edit\vert{}album version\vert{}single version\vert{}live\vert{}mono\vert{}stereo)[^\]]*\]\s*$/i,
+        /\s*\((?:feat|ft|featuring|remaster(?:ed)?|deluxe|bonus|explicit|radio edit|album version|single version|live|mono|stereo)[^)]*\)\s*$/i,
+        /\s*\[(?:feat|ft|featuring|remaster(?:ed)?|deluxe|bonus|explicit|radio edit|album version|single version|live|mono|stereo)[^\]]*\]\s*$/i,
         /\s*-\s*(?:remaster(?:ed)?|\d{4}\s+remaster|radio edit|single version|album version|explicit|clean).*$/i
     ];
 

@@ -21,23 +21,47 @@
     let retryNonce = $state(0);
     let autoScrollPaused = $state(false);
     let scrollEl = $state<HTMLDivElement | null>(null);
+    let activeIndex = $state(-1);
 
     let pauseTimer: ReturnType<typeof setTimeout> | undefined;
     let lastFetchKey = "";
     let lastRetryNonce = 0;
     let lastAutoScrollTrackId = "";
+    let lastProgressTrackId = "";
     let lastScrolledIndex = -2;
-    let lastScrolledProgressMs = 0;
     let lastProgressMs = 0;
     let highWaterProgressMs = 0;
 
-    const trackKey = $derived(
-        track ? `${track.trackId}::${track.artist}::${track.title}` : ""
-    );
+    const trackKey = $derived(track?.trackId ?? "");
 
-    const activeIndex = $derived.by(() => {
-        if (!result || result.status !== "synced") return -1;
-        return findActiveLyricIndex(result.lines, progressMs);
+    $effect(() => {
+        const currentTrackId = track?.trackId ?? "";
+        const currentProgress = progressMs;
+        const lines = result?.status === "synced" ? result.lines : null;
+        const nextIndex = lines ? findActiveLyricIndex(lines, currentProgress) : -1;
+
+        if (currentTrackId !== lastProgressTrackId) {
+            lastProgressTrackId = currentTrackId;
+            lastProgressMs = currentProgress;
+            highWaterProgressMs = currentProgress;
+            lastScrolledIndex = -2;
+            activeIndex = nextIndex;
+            return;
+        }
+
+        const previousIndex = untrack(() => activeIndex);
+        const isTinyBackwardCorrection =
+            currentProgress < lastProgressMs &&
+            currentProgress > highWaterProgressMs - 1500;
+        const isRealBackwardSeek = currentProgress < highWaterProgressMs - 1500;
+        if (!(nextIndex < previousIndex && isTinyBackwardCorrection)) {
+            activeIndex = nextIndex;
+        }
+
+        lastProgressMs = currentProgress;
+        highWaterProgressMs = isRealBackwardSeek
+            ? currentProgress
+            : Math.max(highWaterProgressMs, currentProgress);
     });
 
     function clearPauseTimer() {
@@ -54,9 +78,8 @@
         pauseTimer = setTimeout(() => {
             autoScrollPaused = false;
             lastScrolledIndex = -2;
-            lastScrolledProgressMs = 0;
-            lastProgressMs = 0;
-            highWaterProgressMs = 0;
+            lastProgressMs = progressMs;
+            highWaterProgressMs = progressMs;
         }, 5000);
     }
 
@@ -64,9 +87,8 @@
         clearPauseTimer();
         autoScrollPaused = false;
         lastScrolledIndex = -2;
-        lastScrolledProgressMs = 0;
-        lastProgressMs = 0;
-        highWaterProgressMs = 0;
+        lastProgressMs = progressMs;
+        highWaterProgressMs = progressMs;
         scrollToActive(activeIndex, false);
     }
 
@@ -82,7 +104,16 @@
         const el = container.querySelector<HTMLElement>(`[data-lyric-index="${index}"]`);
         if (!el) return;
 
-        const targetTop = Math.max(0, el.offsetTop - container.clientHeight * 0.36);
+        const containerRect = container.getBoundingClientRect();
+        const lineRect = el.getBoundingClientRect();
+        const targetTop = Math.max(
+            0,
+            container.scrollTop +
+                lineRect.top -
+                containerRect.top -
+                container.clientTop -
+                container.clientHeight * 0.36
+        );
         container.scrollTo({ top: targetTop, behavior: instant ? "auto" : "smooth" });
     }
 
@@ -101,7 +132,7 @@
         if (!container) return;
 
         const onKeyDown = (e: KeyboardEvent) => {
-            if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+            if (e.ctrlKey || e.altKey || e.metaKey) return;
             if (
                 e.key === "ArrowUp" ||
                 e.key === "ArrowDown" ||
@@ -133,9 +164,6 @@
         clearPauseTimer();
         autoScrollPaused = false;
         lastScrolledIndex = -2;
-        lastScrolledProgressMs = 0;
-        lastProgressMs = 0;
-        highWaterProgressMs = 0;
 
         if (!currentTrack) {
             result = null;
@@ -189,28 +217,14 @@
         const idx = activeIndex;
         const paused = autoScrollPaused;
         const status = result?.status;
-        const currentProgress = untrack(() => progressMs);
 
         if (status !== "synced" || paused || !scrollEl) return;
 
         const isNewTrack = currentTrackId !== lastAutoScrollTrackId;
-
-        // Track progress on every update, not just when the index changes.
-        lastProgressMs = currentProgress;
-        if (currentProgress > highWaterProgressMs) {
-            highWaterProgressMs = currentProgress;
-        }
-
         if (!isNewTrack && idx === lastScrolledIndex) return;
-
-        const isBackward = idx < lastScrolledIndex;
-        const isRealBackwardSeek =
-            isBackward && currentProgress < highWaterProgressMs - 1500;
-        if (!isNewTrack && isBackward && !isRealBackwardSeek) return;
 
         lastAutoScrollTrackId = currentTrackId;
         lastScrolledIndex = idx;
-        lastScrolledProgressMs = currentProgress;
 
         requestAnimationFrame(() => {
             scrollToActive(idx, isNewTrack);
@@ -254,10 +268,13 @@
             <p class="state-sub">Sit back and enjoy the music.</p>
         </div>
     {:else}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <div
             class="lyrics-scroll"
             bind:this={scrollEl}
             tabindex="0"
+            role="region"
+            aria-label="Lyrics"
             onwheel={pauseAutoScroll}
         >
             {#if result.status === "synced"}

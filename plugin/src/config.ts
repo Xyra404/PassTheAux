@@ -5,6 +5,8 @@ export interface BridgeConfig {
     bridgeToken: string;
     /** Enables verbose console logging for debugging. */
     debug: boolean;
+    /** Allow plaintext connections to non-loopback hosts on trusted networks. */
+    allowInsecure: boolean;
 }
 
 export type ConfigValidationResult =
@@ -19,7 +21,8 @@ const WHITESPACE_RE = /\s/;
 export const DEFAULT_CONFIG: BridgeConfig = {
     serverUrl: "",
     bridgeToken: "",
-    debug: false
+    debug: false,
+    allowInsecure: false
 };
 
 function stripControlChars(value: unknown): string {
@@ -30,7 +33,7 @@ function stripControlChars(value: unknown): string {
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-    const h = hostname.toLowerCase().replace(/^[|]$/g, "");
+    const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
     if (h === "localhost" || h.endsWith(".localhost") || h === "::1") {
         return true;
     }
@@ -97,7 +100,8 @@ export function sanitizeConfig(raw: Partial<BridgeConfig>): BridgeConfig {
     return {
         serverUrl: sanitizeServerUrl(raw.serverUrl),
         bridgeToken: stripControlChars(raw.bridgeToken).trim(),
-        debug: Boolean(raw.debug)
+        debug: Boolean(raw.debug),
+        allowInsecure: Boolean(raw.allowInsecure)
     };
 }
 
@@ -133,7 +137,7 @@ export function validateConfig(
         return { ok: false, error: "Server URL must include a valid host." };
     }
     if (
-        !options.allowInsecure &&
+        !(options.allowInsecure ?? config.allowInsecure) &&
         (parsed.protocol === "http:" || parsed.protocol === "ws:") &&
         !isLoopbackHostname(parsed.hostname)
     ) {

@@ -778,7 +778,23 @@
 
             function renderState(state) {
                 if (!state || typeof state !== "object") return;
-                lastState = state;
+                const incomingNowPlaying = state.nowPlaying;
+                const previousNowPlaying = lastState && lastState.nowPlaying;
+                const playbackChanged =
+                    !previousNowPlaying ||
+                    !incomingNowPlaying ||
+                    previousNowPlaying.track.trackId !== incomingNowPlaying.track.trackId ||
+                    previousNowPlaying.progressMs !== incomingNowPlaying.progressMs ||
+                    previousNowPlaying.isPlaying !== incomingNowPlaying.isPlaying;
+                const nowPlaying = incomingNowPlaying
+                    ? {
+                        ...incomingNowPlaying,
+                        updatedAtMs: playbackChanged
+                            ? Date.now()
+                            : previousNowPlaying.updatedAtMs
+                    }
+                    : null;
+                lastState = { ...state, nowPlaying };
                 roomPill.textContent = state.roomCode ? "Room " + sanitizeText(state.roomCode, MAX_ROOM_CODE_LEN) : "";
 
                 if (state.locked) {
@@ -795,7 +811,7 @@
                     setStatus("live", "Live · " + count + " listening");
                 }
 
-                renderNowPlaying(state.nowPlaying);
+                renderNowPlaying(nowPlaying);
                 renderQueue(state.queue);
             }
 
@@ -866,6 +882,7 @@
                     );
                     if (reqId !== searchSeq) return;
                     const data = await readJsonSafe(res);
+                    if (controller.signal.aborted || reqId !== searchSeq) return;
                     if (!res.ok) {
                         searchHint.textContent = formatHttpError(res, data, "Search failed.");
                         renderSearchResults([]);

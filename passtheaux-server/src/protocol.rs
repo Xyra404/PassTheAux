@@ -1,6 +1,5 @@
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TRACK_ID_CHARS: usize = 64;
 const MAX_ID_CHARS: usize = 64;
@@ -11,14 +10,6 @@ const MAX_ACTION_CHARS: usize = 64;
 const MAX_ERROR_CHARS: usize = 200;
 const MAX_COVER_URL_LEN: usize = 512;
 const MAX_DURATION_MS: u64 = 6 * 60 * 60 * 1000;
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
 
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
     raw.trim()

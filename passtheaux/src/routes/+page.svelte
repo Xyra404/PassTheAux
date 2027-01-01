@@ -44,6 +44,7 @@
     let snapshot = $state<ClientSnapshot>(emptySnapshot());
     let settingsOpen = $state(false);
     let qrModalOpen = $state(false);
+    let qrDialogEl = $state<HTMLDialogElement | null>(null);
     let showLyrics = $state(true);
     let showToken = $state(false);
     let isFullscreen = $state(false);
@@ -111,6 +112,16 @@
     const ambientBgValue = $derived(
         nowPlaying?.track.coverUrl ? `url(${JSON.stringify(nowPlaying.track.coverUrl)})` : ""
     );
+
+    $effect(() => {
+        const dialog = qrDialogEl;
+        if (!dialog) return;
+        if (qrModalOpen && !dialog.open) {
+            dialog.showModal();
+        } else if (!qrModalOpen && dialog.open) {
+            dialog.close();
+        }
+    });
 
     $effect(() => {
         const url = effectiveJoinUrl;
@@ -323,9 +334,7 @@
                 e.preventDefault();
                 void toggleFullscreen();
             } else if (e.key === "Escape") {
-                if (qrModalOpen) {
-                    qrModalOpen = false;
-                } else if (settingsOpen) {
+                if (settingsOpen) {
                     settingsOpen = false;
                 }
             }
@@ -763,21 +772,23 @@
     {/if}
 
     {#if qrModalOpen && snapshot.room.roomCode}
-        <div
+        <dialog
+            bind:this={qrDialogEl}
             class="modal-backdrop"
-            role="presentation"
+            aria-label="Join Room QR Code"
+            onclose={() => (qrModalOpen = false)}
             onclick={(e) => {
-                if (e.target === e.currentTarget) qrModalOpen = false;
+                if (e.target === e.currentTarget) qrDialogEl?.close();
             }}
         >
-            <div class="modal qr-modal" role="dialog" aria-modal="true" aria-label="Join Room QR Code">
+            <div class="modal qr-modal">
                 <div class="modal-head">
                     <h2>Join Room</h2>
                     <button
                         type="button"
                         class="q-remove"
                         aria-label="Close"
-                        onclick={() => (qrModalOpen = false)}
+                        onclick={() => qrDialogEl?.close()}
                     >
                         <Icons name="close" size={18} />
                     </button>
@@ -793,7 +804,7 @@
                     <span class="qr-modal-url">{displayJoinUrl}</span>
                 </div>
             </div>
-        </div>
+        </dialog>
     {/if}
 
     {#if settingsOpen}
@@ -1740,6 +1751,20 @@
         padding: 20px;
         background: rgba(0, 0, 0, 0.68);
         backdrop-filter: blur(10px);
+    }
+
+    dialog.modal-backdrop {
+        width: 100%;
+        height: 100%;
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        border: 0;
+        color: inherit;
+    }
+
+    dialog.modal-backdrop::backdrop {
+        background: transparent;
     }
 
     .modal {
