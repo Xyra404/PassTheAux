@@ -28,9 +28,11 @@
     let lastAutoScrollTrackId = "";
     let lastScrolledIndex = -2;
     let lastScrolledProgressMs = 0;
+    let lastProgressMs = 0;
+    let highWaterProgressMs = 0;
 
     const trackKey = $derived(
-        track ? `${track.trackId}::${track.artist}::${track.title}::${track.durationMs}` : ""
+        track ? `${track.trackId}::${track.artist}::${track.title}` : ""
     );
 
     const activeIndex = $derived.by(() => {
@@ -53,6 +55,8 @@
             autoScrollPaused = false;
             lastScrolledIndex = -2;
             lastScrolledProgressMs = 0;
+            lastProgressMs = 0;
+            highWaterProgressMs = 0;
         }, 5000);
     }
 
@@ -61,6 +65,8 @@
         autoScrollPaused = false;
         lastScrolledIndex = -2;
         lastScrolledProgressMs = 0;
+        lastProgressMs = 0;
+        highWaterProgressMs = 0;
         scrollToActive(activeIndex, false);
     }
 
@@ -91,6 +97,31 @@
     });
 
     $effect(() => {
+        const container = scrollEl;
+        if (!container) return;
+
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+            if (
+                e.key === "ArrowUp" ||
+                e.key === "ArrowDown" ||
+                e.key === "PageUp" ||
+                e.key === "PageDown" ||
+                e.key === "Home" ||
+                e.key === "End" ||
+                e.key === " "
+            ) {
+                pauseAutoScroll();
+            }
+        };
+
+        container.addEventListener("keydown", onKeyDown);
+        return () => {
+            container.removeEventListener("keydown", onKeyDown);
+        };
+    });
+
+    $effect(() => {
         const currentKey = trackKey;
         const nonce = retryNonce;
         const currentTrack = untrack(() => track);
@@ -103,12 +134,19 @@
         autoScrollPaused = false;
         lastScrolledIndex = -2;
         lastScrolledProgressMs = 0;
+        lastProgressMs = 0;
+        highWaterProgressMs = 0;
 
         if (!currentTrack) {
             result = null;
             fetchError = null;
             loading = false;
             return;
+        }
+
+        if (isNewTrack) {
+            result = null;
+            fetchError = null;
         }
 
         const controller = new AbortController();
@@ -132,9 +170,6 @@
                 if (controller.signal.aborted) return;
                 result = lyrics;
                 loading = false;
-                if (scrollEl) {
-                    scrollEl.scrollTop = 0;
-                }
             })
             .catch((err) => {
                 if (controller.signal.aborted) return;
@@ -159,13 +194,19 @@
         if (status !== "synced" || paused || !scrollEl) return;
 
         const isNewTrack = currentTrackId !== lastAutoScrollTrackId;
+
+        // Track progress on every update, not just when the index changes.
+        lastProgressMs = currentProgress;
+        if (currentProgress > highWaterProgressMs) {
+            highWaterProgressMs = currentProgress;
+        }
+
         if (!isNewTrack && idx === lastScrolledIndex) return;
 
+        const isBackward = idx < lastScrolledIndex;
         const isRealBackwardSeek =
-            !isNewTrack &&
-            idx < lastScrolledIndex &&
-            currentProgress < lastScrolledProgressMs - 1500;
-        if (!isNewTrack && idx < lastScrolledIndex && !isRealBackwardSeek) return;
+            isBackward && currentProgress < highWaterProgressMs - 1500;
+        if (!isNewTrack && isBackward && !isRealBackwardSeek) return;
 
         lastAutoScrollTrackId = currentTrackId;
         lastScrolledIndex = idx;
@@ -216,6 +257,7 @@
         <div
             class="lyrics-scroll"
             bind:this={scrollEl}
+            tabindex="0"
             onwheel={pauseAutoScroll}
         >
             {#if result.status === "synced"}
