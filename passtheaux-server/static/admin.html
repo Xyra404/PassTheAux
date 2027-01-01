@@ -346,6 +346,29 @@
             border: 1px solid var(--border);
         }
 
+        .queue-drag-handle {
+            flex: 0 0 auto;
+            color: var(--muted);
+            cursor: grab;
+            font-size: 1.1rem;
+            line-height: 1;
+            user-select: none;
+            touch-action: none;
+        }
+
+        .queue-item.is-dragging {
+            opacity: 0.45;
+            cursor: grabbing;
+        }
+
+        .queue-item.drop-before {
+            box-shadow: inset 0 2px var(--accent);
+        }
+
+        .queue-item.drop-after {
+            box-shadow: inset 0 -2px var(--accent);
+        }
+
         .empty {
             color: var(--muted);
             font-size: 0.84rem;
@@ -596,6 +619,9 @@
             const queueHeader = document.getElementById("queueHeader");
             const clearQueueBtn = document.getElementById("clearQueueBtn");
             const queueList = document.getElementById("queueList");
+            let draggedQueueItemId = null;
+            let queuePointerDrag = null;
+            let renderedQueueKey = "";
             const guestsHeader = document.getElementById("guestsHeader");
             const guestList = document.getElementById("guestList");
             const banList = document.getElementById("banList");
@@ -935,21 +961,108 @@
                 seekCur.textContent = formatMs(elapsed);
             }
 
-            function moveQueueItem(index, delta) {
-                const queue = (currentAdminState && currentAdminState.room && currentAdminState.room.queue) || [];
-                const target = index + delta;
-                if (target < 0 || target >= queue.length) return;
-                const ids = queue.map((t) => t.queueItemId).filter(Boolean);
-                if (ids.length !== queue.length) return;
-                const tmp = ids[index];
-                ids[index] = ids[target];
-                ids[target] = tmp;
-                sendCmd({ type: "reorder_queue", queueItemIds: ids });
+            function clearQueueDropIndicators() {
+                queueList.querySelectorAll(".queue-item").forEach((row) => {
+                    row.classList.remove("drop-before", "drop-after");
+                });
             }
+
+            function dropQueueItem(targetId, afterTarget) {
+                const queue = (currentAdminState && currentAdminState.room && currentAdminState.room.queue) || [];
+                const ids = queue.map((track) => track.queueItemId);
+                if (
+                    !draggedQueueItemId ||
+                    !ids.every(Boolean) ||
+                    !ids.includes(draggedQueueItemId) ||
+                    !ids.includes(targetId) ||
+                    draggedQueueItemId === targetId
+                ) {
+                    return;
+                }
+
+                const orderedIds = ids.filter((id) => id !== draggedQueueItemId);
+                let targetIndex = orderedIds.indexOf(targetId);
+                if (afterTarget) targetIndex += 1;
+                orderedIds.splice(targetIndex, 0, draggedQueueItemId);
+                if (orderedIds.some((id, index) => id !== ids[index])) {
+                    sendCmd({ type: "reorder_queue", queueItemIds: orderedIds });
+                }
+            }
+
+            function updateQueuePointerTarget(clientX, clientY) {
+                const target = document.elementFromPoint(clientX, clientY);
+                const row = target instanceof Element ? target.closest(".queue-item") : null;
+                const targetId = row && row.dataset.queueItemId;
+                clearQueueDropIndicators();
+                if (!targetId || targetId === queuePointerDrag.queueItemId) return null;
+
+                const rect = row.getBoundingClientRect();
+                const afterTarget = clientY > rect.top + rect.height / 2;
+                row.classList.add(afterTarget ? "drop-after" : "drop-before");
+                return { targetId, afterTarget };
+            }
+
+            function onQueuePointerDown(event, queueItemId, handle) {
+                if (!queueItemId || !event.isPrimary || event.button !== 0) return;
+                queuePointerDrag = {
+                    queueItemId,
+                    pointerId: event.pointerId,
+                    startX: event.clientX,
+                    startY: event.clientY,
+                    active: false,
+                    row: handle.closest(".queue-item")
+                };
+                handle.setPointerCapture(event.pointerId);
+                event.preventDefault();
+            }
+
+            function onQueuePointerMove(event) {
+                const drag = queuePointerDrag;
+                if (!drag || drag.pointerId !== event.pointerId) return;
+                if (!drag.active) {
+                    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
+                    drag.active = true;
+                    draggedQueueItemId = drag.queueItemId;
+                    if (drag.row) drag.row.classList.add("is-dragging");
+                }
+                event.preventDefault();
+                updateQueuePointerTarget(event.clientX, event.clientY);
+            }
+
+            function finishQueuePointerDrag(event, shouldReorder) {
+                const drag = queuePointerDrag;
+                if (!drag || drag.pointerId !== event.pointerId) return;
+                if (shouldReorder && drag.active) {
+                    const target = updateQueuePointerTarget(event.clientX, event.clientY);
+                    if (target) dropQueueItem(target.targetId, target.afterTarget);
+                }
+                queuePointerDrag = null;
+                draggedQueueItemId = null;
+                if (drag.row) drag.row.classList.remove("is-dragging");
+                clearQueueDropIndicators();
+            }
+
+            window.addEventListener("pointermove", onQueuePointerMove, { passive: false });
+            window.addEventListener("pointerup", (event) => finishQueuePointerDrag(event, true));
+            window.addEventListener("pointercancel", (event) => finishQueuePointerDrag(event, false));
 
             function renderQueue(queue, canControl) {
                 queueHeader.textContent = "Queue (" + queue.length + ")";
                 clearQueueBtn.disabled = queue.length === 0 || !canControl;
+
+                const queueKey = JSON.stringify([
+                    canControl,
+                    queue.map((track) => [
+                        track.queueItemId || "",
+                        track.trackId,
+                        track.title,
+                        track.artist,
+                        track.addedBy || "",
+                        track.durationMs
+                    ])
+                ]);
+                if (queueKey === renderedQueueKey) return;
+                renderedQueueKey = queueKey;
 
                 if (!queue.length) {
                     const empty = document.createElement("div");
@@ -961,7 +1074,17 @@
 
                 const rows = queue.map((track, idx) => {
                     const row = document.createElement("div");
-                    row.className = "item";
+                    row.className = "item queue-item";
+                    row.dataset.queueItemId = track.queueItemId || "";
+                    const dragHandle = document.createElement("span");
+                    dragHandle.className = "queue-drag-handle";
+                    dragHandle.textContent = "⠿";
+                    dragHandle.title = "Drag to reorder";
+                    dragHandle.setAttribute("aria-hidden", "true");
+                    dragHandle.addEventListener("pointerdown", (event) => {
+                        onQueuePointerDown(event, canControl ? track.queueItemId : null, dragHandle);
+                    });
+                    row.appendChild(dragHandle);
                     row.appendChild(makeCover(track.coverUrl, true));
 
                     const meta = document.createElement("div");
@@ -983,20 +1106,6 @@
                     const controls = document.createElement("div");
                     controls.className = "row";
 
-                    const up = document.createElement("button");
-                    up.type = "button";
-                    up.className = "btn sm";
-                    up.textContent = "↑";
-                    up.disabled = !canControl || idx === 0 || !track.queueItemId;
-                    up.addEventListener("click", () => moveQueueItem(idx, -1));
-
-                    const down = document.createElement("button");
-                    down.type = "button";
-                    down.className = "btn sm";
-                    down.textContent = "↓";
-                    down.disabled = !canControl || idx === queue.length - 1 || !track.queueItemId;
-                    down.addEventListener("click", () => moveQueueItem(idx, 1));
-
                     const playNow = document.createElement("button");
                     playNow.type = "button";
                     playNow.className = "btn sm primary";
@@ -1011,7 +1120,7 @@
                     del.disabled = !canControl || !track.queueItemId;
                     del.addEventListener("click", () => sendCmd({ type: "remove_track", queueItemId: track.queueItemId }));
 
-                    controls.append(up, down, playNow, del);
+                    controls.append(playNow, del);
                     row.appendChild(controls);
                     return row;
                 });

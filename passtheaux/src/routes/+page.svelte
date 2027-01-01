@@ -53,6 +53,16 @@
     let displayProgressMs = $state(0);
     let uiError = $state<string | null>(null);
     let busy = $state(false);
+    let draggedQueueItemId = $state<string | null>(null);
+    let queueDropTargetId = $state<string | null>(null);
+    let queueDropAfter = $state(false);
+    let queuePointerDrag: {
+        queueItemId: string;
+        pointerId: number;
+        startX: number;
+        startY: number;
+        active: boolean;
+    } | null = null;
 
     const isConnected = $derived(snapshot.status.kind === "connected");
     const isConnecting = $derived(
@@ -269,17 +279,89 @@
         }
     }
 
-    function moveQueueItem(index: number, direction: -1 | 1) {
-        const reordered = [...snapshot.room.queue];
-        const targetIndex = index + direction;
-        if (targetIndex < 0 || targetIndex >= reordered.length) return;
-        [reordered[index], reordered[targetIndex]] = [reordered[targetIndex], reordered[index]];
+    function sendQueueOrder(reordered: ClientSnapshot["room"]["queue"]) {
         const orderedQueueItemIds = reordered
             .map((track) => track.queueItemId)
             .filter((id): id is string => Boolean(id));
-        if (orderedQueueItemIds.length > 0) {
+        if (
+            orderedQueueItemIds.length === reordered.length &&
+            orderedQueueItemIds.some((id, index) => id !== snapshot.room.queue[index]?.queueItemId)
+        ) {
             void dispatch({ type: "reorder_queue", orderedQueueItemIds });
         }
+    }
+
+    function beginQueuePointerDrag(event: PointerEvent, queueItemId: string | null | undefined) {
+        if (!queueItemId || !event.isPrimary || event.button !== 0) {
+            event.preventDefault();
+            return;
+        }
+        queuePointerDrag = {
+            queueItemId,
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            active: false
+        };
+        queueDropTargetId = null;
+        (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+        event.preventDefault();
+    }
+
+    function updateQueuePointerTarget(clientX: number, clientY: number) {
+        const target = document.elementFromPoint(clientX, clientY)?.closest(
+            "[data-queue-item-id]"
+        ) as HTMLElement | null;
+        const targetQueueItemId = target?.dataset.queueItemId;
+        if (!targetQueueItemId || targetQueueItemId === queuePointerDrag?.queueItemId) {
+            queueDropTargetId = null;
+            return;
+        }
+        const rect = target.getBoundingClientRect();
+        queueDropTargetId = targetQueueItemId;
+        queueDropAfter = clientY > rect.top + rect.height / 2;
+    }
+
+    function moveQueuePointer(event: PointerEvent) {
+        const drag = queuePointerDrag;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+
+        if (!drag.active) {
+            const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+            if (distance < 5) return;
+            drag.active = true;
+            draggedQueueItemId = drag.queueItemId;
+        }
+
+        event.preventDefault();
+        updateQueuePointerTarget(event.clientX, event.clientY);
+    }
+
+    function finishQueuePointerDrag(event: PointerEvent, shouldReorder: boolean) {
+        const drag = queuePointerDrag;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+
+        if (shouldReorder && drag.active) {
+            updateQueuePointerTarget(event.clientX, event.clientY);
+            const targetQueueItemId = queueDropTargetId;
+            const reordered = [...snapshot.room.queue];
+            const sourceIndex = reordered.findIndex((track) => track.queueItemId === drag.queueItemId);
+            const targetIndex = reordered.findIndex((track) => track.queueItemId === targetQueueItemId);
+            if (sourceIndex >= 0 && targetIndex >= 0) {
+                const [moved] = reordered.splice(sourceIndex, 1);
+                let insertionIndex = reordered.findIndex(
+                    (track) => track.queueItemId === targetQueueItemId
+                );
+                if (queueDropAfter) insertionIndex += 1;
+                reordered.splice(insertionIndex, 0, moved);
+                sendQueueOrder(reordered);
+            }
+        }
+
+        queuePointerDrag = null;
+        draggedQueueItemId = null;
+        queueDropTargetId = null;
+        queueDropAfter = false;
     }
 
     function seekTo(event: Event) {
@@ -312,6 +394,12 @@
 
         let unlisten: (() => void) | undefined;
         let disposed = false;
+        const onPointerMove = (event: PointerEvent) => moveQueuePointer(event);
+        const onPointerUp = (event: PointerEvent) => finishQueuePointerDrag(event, true);
+        const onPointerCancel = (event: PointerEvent) => finishQueuePointerDrag(event, false);
+        window.addEventListener("pointermove", onPointerMove, { passive: false });
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("pointercancel", onPointerCancel);
 
         const init = async () => {
             try {
@@ -361,6 +449,9 @@
             disposed = true;
             unlisten?.();
             window.removeEventListener("keydown", onKeydown);
+            window.removeEventListener("pointermove", onPointerMove);
+            window.removeEventListener("pointerup", onPointerUp);
+            window.removeEventListener("pointercancel", onPointerCancel);
         };
     });
 </script>
@@ -653,14 +744,29 @@
                         {:else}
                             <ul class="queue-list">
                                 {#each snapshot.room.queue as track, i (track.queueItemId ?? `${track.trackId}-${i}`)}
-                                    <li class="queue-item">
+                                    <li
+                                        data-queue-item-id={track.queueItemId ?? ""}
+                                        class={{
+                                            "queue-item": true,
+                                            "is-dragging": draggedQueueItemId === track.queueItemId,
+                                            "drop-before": queueDropTargetId === track.queueItemId && !queueDropAfter,
+                                            "drop-after": queueDropTargetId === track.queueItemId && queueDropAfter
+                                        }}
+                                    >
                                         {#if track.coverUrl}
-                                            <img class="q-thumb" src={track.coverUrl} alt="" />
+                                            <img class="q-thumb" src={track.coverUrl} alt="" draggable="false" />
                                         {:else}
                                             <div class="q-thumb placeholder">
                                                 <Icons name="music" size={16} />
                                             </div>
                                         {/if}
+                                        <button
+                                            type="button"
+                                            class="q-drag-handle"
+                                            aria-label={`Drag ${track.title} to reorder`}
+                                            title="Drag to reorder"
+                                            onpointerdown={(event) => beginQueuePointerDrag(event, track.queueItemId)}
+                                        >⠿</button>
                                         <div class="q-meta">
                                             <span class="q-title">{track.title}</span>
                                             <span class="q-sub">
@@ -685,26 +791,6 @@
                                                     })}
                                             >
                                                 Play
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="q-action q-order"
-                                                title="Move up"
-                                                aria-label={`Move ${track.title} up`}
-                                                disabled={!snapshot.room.bridgeConnected || i === 0}
-                                                onclick={() => moveQueueItem(i, -1)}
-                                            >
-                                                ↑
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="q-action q-order"
-                                                title="Move down"
-                                                aria-label={`Move ${track.title} down`}
-                                                disabled={!snapshot.room.bridgeConnected || i === snapshot.room.queue.length - 1}
-                                                onclick={() => moveQueueItem(i, 1)}
-                                            >
-                                                ↓
                                             </button>
                                             <button
                                                 type="button"
@@ -1564,6 +1650,32 @@
         transition: background 0.14s ease;
     }
 
+    .q-drag-handle {
+        flex: 0 0 auto;
+        color: rgba(255, 255, 255, 0.45);
+        cursor: grab;
+        font-size: 1.1rem;
+        line-height: 1;
+        user-select: none;
+        touch-action: none;
+        border: 0;
+        background: transparent;
+        padding: 0;
+    }
+
+    .queue-item.is-dragging {
+        opacity: 0.45;
+        cursor: grabbing;
+    }
+
+    .queue-item.drop-before {
+        box-shadow: inset 0 2px var(--accent);
+    }
+
+    .queue-item.drop-after {
+        box-shadow: inset 0 -2px var(--accent);
+    }
+
     .queue-item:hover {
         background: rgba(255, 255, 255, 0.07);
     }
@@ -1637,11 +1749,6 @@
     .q-action:disabled {
         opacity: 0.35;
         cursor: not-allowed;
-    }
-
-    .q-action.q-order {
-        font-size: 0.95rem;
-        padding-inline: 5px;
     }
 
     .q-remove {
