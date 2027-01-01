@@ -349,6 +349,15 @@ const client = new BridgeWsClient(currentConfig, {
                         const reordered = await Promise.resolve(
                             adapter.reorderUpcoming(msg.orderedTrackIds)
                         );
+                        if (reordered) {
+                            console.info(
+                                `[PassTheAux Bridge] Reordered ${msg.orderedTrackIds.length} upcoming Tidal queue entries.`
+                            );
+                        } else {
+                            console.warn(
+                                "[PassTheAux Bridge] Tidal queue reorder was not applied; requested tracks were not found in the upcoming queue."
+                            );
+                        }
                         if (!disposed) {
                             client.send({
                                 type: "ack",
