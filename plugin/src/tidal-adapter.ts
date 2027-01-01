@@ -2,6 +2,30 @@ import { ContentBase, MediaItem, PlayState, redux } from "@luna/lib";
 import type { NowPlaying, Track } from "./protocol";
 
 export type UnloadFn = () => void;
+export type RepeatMode = "off" | "all" | "one";
+
+export interface PlayerState {
+    volume: number | null;
+    muted: boolean | null;
+    shuffle: boolean | null;
+    repeatMode: RepeatMode | null;
+}
+
+export interface TidalAdapterCallbacks {
+    onNowPlaying: (nowPlaying: NowPlaying | null) => void;
+    onPlaybackState: (state: {
+        isPlaying: boolean;
+        progressMs: number;
+        updatedAtMs: number;
+    }) => void;
+    onPlayerState?: (state: PlayerState) => void;
+}
+
+// Set to true if your local luna.d.ts expects 0..1 volume values instead of 0..100
+const VOLUME_IS_NORMALIZED = false;
+const SEEK_DRIFT_THRESHOLD_MS = 1200;
+const WATCHER_INTERVAL_MS = 1000;
+const SEEK_SETTLE_DELAY_MS = 40;
 
 type DynamicRecord = Record<string, unknown>;
 type AnyFn = (...args: unknown[]) => unknown;
@@ -22,6 +46,12 @@ function parseTrackId(raw: string): number | string {
     return /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
 }
 
+function extractElementTrackId(el: unknown): string | null {
+    const rec = asRecord(el);
+    const id = rec.mediaItemId ?? asRecord(rec.mediaItem).id ?? rec.id;
+    return id !== undefined && id !== null ? String(id) : null;
+}
+
 function readDurationMs(item: unknown, tidalItem: DynamicRecord): number {
     const rec = asRecord(item);
     const playbackContext = asRecord(asRecord(PlayState).playbackContext);
@@ -29,6 +59,42 @@ function readDurationMs(item: unknown, tidalItem: DynamicRecord): number {
     return typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
         ? Math.round(rawDuration * 1000)
         : 0;
+}
+
+function getReduxState(): DynamicRecord {
+    const getState = getFn(asRecord(asRecord(redux).store), "getState");
+    return getState ? asRecord(getState()) : {};
+}
+
+function normalizeRepeatMode(raw: unknown): RepeatMode | null {
+    if (raw === undefined || raw === null) return null;
+
+    const repeatEnum = asRecord(asRecord(redux).RepeatMode);
+    if (Object.keys(repeatEnum).length > 0) {
+        if (raw === repeatEnum.Off || raw === repeatEnum.OFF) return "off";
+        if (raw === repeatEnum.All || raw === repeatEnum.ALL) return "all";
+        if (raw === repeatEnum.One || raw === repeatEnum.ONE) return "one";
+    }
+
+    if (typeof raw === "string") {
+        const lower = raw.toLowerCase();
+        if (lower === "off" || lower === "none") return "off";
+        if (lower === "all" || lower === "queue") return "all";
+        if (lower === "one" || lower === "track") return "one";
+    }
+
+    if (raw === 0) return "off";
+    if (raw === 1) return "all";
+    if (raw === 2) return "one";
+
+    return null;
+}
+
+function toRuntimeRepeatMode(mode: RepeatMode): unknown {
+    const repeatEnum = asRecord(asRecord(redux).RepeatMode);
+    if (mode === "off") return repeatEnum.Off ?? repeatEnum.OFF ?? 0;
+    if (mode === "all") return repeatEnum.All ?? repeatEnum.ALL ?? 1;
+    return repeatEnum.One ?? repeatEnum.ONE ?? 2;
 }
 
 async function resolveTrack(item: unknown): Promise<Track | null> {
@@ -161,27 +227,53 @@ export class TidalAdapter {
     private currentTrack: Track | null = null;
     private isPlaying = false;
     private progressMs = 0;
+    private lastEmitProgressMs = 0;
+    private lastEmitAtMs = 0;
+    private lastPlayerStateKey = "";
+    private transitionSeq = 0;
+    private isTransitioning = false;
+    private disposed = false;
+    private callbacks: TidalAdapterCallbacks | null = null;
 
-    public attach(
-        unloads: Set<UnloadFn>,
-        callbacks: {
-            onNowPlaying: (nowPlaying: NowPlaying | null) => void;
-            onPlaybackState: (state: {
-                isPlaying: boolean;
-                progressMs: number;
-                updatedAtMs: number;
-            }) => void;
-        }
-    ): void {
+    public attach(unloads: Set<UnloadFn>, callbacks: TidalAdapterCallbacks): void {
+        this.disposed = false;
+        this.callbacks = callbacks;
+        this.lastPlayerStateKey = "";
+
+        unloads.add(() => {
+            this.disposed = true;
+            this.callbacks = null;
+        });
+
         MediaItem.onMediaTransition(unloads, async (item: unknown) => {
-            const track = await resolveTrack(item);
-            this.currentTrack = track;
-            this.progressMs = 0;
-            callbacks.onNowPlaying(this.getNowPlaying());
+            const seq = ++this.transitionSeq;
+            this.isTransitioning = true;
+            try {
+                const track = await resolveTrack(item);
+                if (this.disposed || seq !== this.transitionSeq) return;
+
+                const now = Date.now();
+                this.currentTrack = track;
+                this.progressMs = 0;
+                this.lastEmitProgressMs = 0;
+                this.lastEmitAtMs = now;
+                this.callbacks?.onNowPlaying(
+                    track
+                        ? { track, progressMs: 0, isPlaying: this.isPlaying, updatedAtMs: now }
+                        : null
+                );
+            } finally {
+                if (seq === this.transitionSeq) {
+                    this.isTransitioning = false;
+                }
+            }
         });
 
         PlayState.onState(unloads, (state: unknown) => {
+            if (this.disposed) return;
             this.isPlaying = state === "PLAYING";
+
+            if (this.isTransitioning) return;
 
             // Backfill duration if Tidal hadn't populated actualDuration during transition
             if (this.currentTrack && this.currentTrack.durationMs === 0) {
@@ -192,16 +284,73 @@ export class TidalAdapter {
                         ...this.currentTrack,
                         durationMs: Math.round(actualDuration * 1000)
                     };
-                    callbacks.onNowPlaying(this.getNowPlaying());
+                    this.callbacks?.onNowPlaying(this.getNowPlaying());
                 }
             }
 
-            callbacks.onPlaybackState({
-                isPlaying: this.isPlaying,
-                progressMs: this.readProgressMs(),
-                updatedAtMs: Date.now()
-            });
+            this.emitPlaybackState();
+            this.emitPlayerStateIfChanged();
         });
+
+        // Immediate hook on TIDAL's seek Redux action (falls back cleanly to drift watcher below)
+        const intercept = getFn(redux, "intercept");
+        if (intercept) {
+            let pendingSeekTimer: ReturnType<typeof setTimeout> | null = null;
+            try {
+                intercept("playbackControls/SEEK", unloads, (payload: unknown): void => {
+                    if (pendingSeekTimer !== null) clearTimeout(pendingSeekTimer);
+                    pendingSeekTimer = setTimeout(() => {
+                        pendingSeekTimer = null;
+                        if (this.disposed || this.isTransitioning || !this.currentTrack) return;
+
+                        const payloadRec = asRecord(payload);
+                        const rawSec =
+                            typeof payload === "number"
+                                ? payload
+                                : (payloadRec.time ?? payloadRec.currentTime ?? payloadRec.position);
+                        const targetMs =
+                            typeof rawSec === "number" && Number.isFinite(rawSec)
+                                ? Math.max(0, Math.round(rawSec * 1000))
+                                : undefined;
+
+                        const actualMs = this.readProgressMs();
+                        const useTarget =
+                            targetMs !== undefined &&
+                            Math.abs(actualMs - this.lastEmitProgressMs) < 200;
+
+                        this.emitPlaybackState(useTarget ? targetMs : actualMs);
+                    }, SEEK_SETTLE_DELAY_MS);
+                });
+                unloads.add(() => {
+                    if (pendingSeekTimer !== null) {
+                        clearTimeout(pendingSeekTimer);
+                        pendingSeekTimer = null;
+                    }
+                });
+            } catch {
+                // Drift watcher below handles seeks if intercept signature differs in this build
+            }
+        }
+
+        // Fallback watcher: catches seeks (playing or paused) and external player-state changes
+        const watcherTimer = setInterval(() => {
+            if (this.disposed) return;
+
+            if (!this.isTransitioning && this.currentTrack) {
+                const actualMs = this.readProgressMs();
+                const expectedMs = this.isPlaying
+                    ? this.lastEmitProgressMs + Math.max(0, Date.now() - this.lastEmitAtMs)
+                    : this.lastEmitProgressMs;
+
+                if (Math.abs(actualMs - expectedMs) > SEEK_DRIFT_THRESHOLD_MS) {
+                    this.emitPlaybackState(actualMs);
+                }
+            }
+
+            this.emitPlayerStateIfChanged();
+        }, WATCHER_INTERVAL_MS);
+
+        unloads.add(() => clearInterval(watcherTimer));
     }
 
     public getNowPlaying(): NowPlaying | null {
@@ -214,17 +363,92 @@ export class TidalAdapter {
         };
     }
 
-    private readProgressMs(): number {
-    const playStateRec = asRecord(PlayState);
-    const rawTime =
-        typeof playStateRec.currentTime === "number" && Number.isFinite(playStateRec.currentTime)
-            ? playStateRec.currentTime
-            : playStateRec.playTime;
+    public getPlayerState(): PlayerState {
+        const playStateRec = asRecord(PlayState);
+        const playbackControls = asRecord(getReduxState().playbackControls);
+        const playQueue = asRecord(getReduxState().playQueue);
 
-    if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
-        this.progressMs = Math.max(0, Math.round(rawTime * 1000));
+        const rawVolume =
+            typeof playStateRec.volume === "number"
+                ? playStateRec.volume
+                : playbackControls.volume;
+        const volume =
+            typeof rawVolume === "number" && Number.isFinite(rawVolume)
+                ? Math.max(0, Math.min(100, Math.round(VOLUME_IS_NORMALIZED ? rawVolume * 100 : rawVolume)))
+                : null;
+
+        const rawMuted =
+            typeof playStateRec.muted === "boolean"
+                ? playStateRec.muted
+                : typeof playStateRec.mute === "boolean"
+                    ? playStateRec.mute
+                    : playbackControls.muted;
+        const muted = typeof rawMuted === "boolean" ? rawMuted : null;
+
+        const rawShuffle =
+            typeof playStateRec.shuffle === "boolean"
+                ? playStateRec.shuffle
+                : playQueue.shuffled;
+        const shuffle = typeof rawShuffle === "boolean" ? rawShuffle : null;
+
+        const repeatMode = normalizeRepeatMode(
+            playStateRec.repeatMode ?? playQueue.repeatMode
+        );
+
+        return { volume, muted, shuffle, repeatMode };
     }
-    return this.progressMs;
+
+    private emitPlaybackState(overrideProgressMs?: number): void {
+        if (this.disposed || !this.callbacks) return;
+        const now = Date.now();
+        const rawProgress = overrideProgressMs ?? this.readProgressMs();
+        const progressMs = Math.max(0, Math.round(rawProgress));
+        this.progressMs = progressMs;
+        this.lastEmitProgressMs = progressMs;
+        this.lastEmitAtMs = now;
+        this.callbacks.onPlaybackState({
+            isPlaying: this.isPlaying,
+            progressMs,
+            updatedAtMs: now
+        });
+    }
+
+    private emitPlayerStateIfChanged(): void {
+        if (this.disposed || !this.callbacks?.onPlayerState) return;
+        const state = this.getPlayerState();
+        const key = `${state.volume}|${state.muted}|${state.shuffle}|${state.repeatMode}`;
+        if (key !== this.lastPlayerStateKey) {
+            this.lastPlayerStateKey = key;
+            this.callbacks.onPlayerState(state);
+        }
+    }
+
+    private readProgressMs(): number {
+        const playStateRec = asRecord(PlayState);
+        const rawTime =
+            typeof playStateRec.currentTime === "number" && Number.isFinite(playStateRec.currentTime)
+                ? playStateRec.currentTime
+                : playStateRec.playTime;
+
+        if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
+            this.progressMs = Math.max(0, Math.round(rawTime * 1000));
+        }
+        return this.progressMs;
+    }
+
+    private readPlayQueue(): { elements: unknown[] | null; currentIndex: number } {
+        let playQueue = asRecord(asRecord(PlayState).playQueue);
+        if (!Array.isArray(playQueue.elements)) {
+            playQueue = asRecord(getReduxState().playQueue);
+        }
+
+        const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
+        const currentIndex =
+            typeof playQueue.currentIndex === "number" && Number.isFinite(playQueue.currentIndex)
+                ? playQueue.currentIndex
+                : -1;
+
+        return { elements, currentIndex };
     }
 
     public async enqueueTrack(trackId: string): Promise<void> {
@@ -269,14 +493,144 @@ export class TidalAdapter {
             return;
         }
 
-        const playQueue = asRecord(asRecord(PlayState).playQueue);
+        const { currentIndex } = this.readPlayQueue();
         const moveTo = getFn(PlayState, "moveTo");
-        if (moveTo && typeof playQueue.currentIndex === "number") {
-            moveTo(playQueue.currentIndex + 1);
+        if (moveTo && currentIndex >= 0) {
+            moveTo(currentIndex + 1);
             return;
         }
 
         throw new Error("No skip/next action found in this runtime.");
+    }
+
+    public previous(): void {
+        const prevFn = getFn(PlayState, "previous");
+        if (prevFn) {
+            prevFn();
+            return;
+        }
+
+        const actions = asRecord(asRecord(redux).actions);
+        const prevAction =
+            getFn(actions, "playQueue/MOVE_PREVIOUS") ??
+            getFn(actions, "playbackControls/SKIP_BACKWARD");
+        if (prevAction) {
+            prevAction();
+            return;
+        }
+
+        const { currentIndex } = this.readPlayQueue();
+        const moveTo = getFn(PlayState, "moveTo");
+        if (moveTo && currentIndex > 0) {
+            moveTo(currentIndex - 1);
+            return;
+        }
+
+        throw new Error("No previous action found in this runtime.");
+    }
+
+    public seek(positionMs: number): void {
+        if (!Number.isFinite(positionMs)) return;
+
+        const maxMs = this.currentTrack?.durationMs ?? 0;
+        const clampedMs =
+            maxMs > 0
+                ? Math.max(0, Math.min(maxMs, Math.round(positionMs)))
+                : Math.max(0, Math.round(positionMs));
+
+        const seekFn = getFn(PlayState, "seek");
+        if (seekFn) {
+            seekFn(clampedMs / 1000);
+            this.emitPlaybackState(clampedMs);
+            return;
+        }
+
+        throw new Error("PlayState.seek() not available in this runtime.");
+    }
+
+    public setVolume(volume: number): void {
+        if (!Number.isFinite(volume)) return;
+        const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+        const runtimeValue = VOLUME_IS_NORMALIZED ? clamped / 100 : clamped;
+
+        const setVolumeFn = getFn(PlayState, "setVolume");
+        if (setVolumeFn) {
+            setVolumeFn(runtimeValue);
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        const actions = asRecord(asRecord(redux).actions);
+        const setVolumeAction = getFn(actions, "playbackControls/SET_VOLUME");
+        if (setVolumeAction) {
+            setVolumeAction({ volume: runtimeValue });
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        throw new Error("No setVolume action found in this runtime. Check luna.d.ts.");
+    }
+
+    public toggleMute(): void {
+        const current = this.getPlayerState().muted;
+        const setMuteFn = getFn(PlayState, "setMute") ?? getFn(PlayState, "setMuted");
+        if (setMuteFn && current !== null) {
+            setMuteFn(!current);
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        const toggleMuteFn = getFn(PlayState, "toggleMute");
+        if (toggleMuteFn) {
+            toggleMuteFn();
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        const actions = asRecord(asRecord(redux).actions);
+        const toggleMuteAction = getFn(actions, "playbackControls/TOGGLE_MUTE");
+        if (toggleMuteAction) {
+            toggleMuteAction();
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        throw new Error("No mute action found in this runtime. Check luna.d.ts.");
+    }
+
+    public setShuffle(enabled: boolean): void {
+        const setShuffleFn = getFn(PlayState, "setShuffle");
+        if (setShuffleFn) {
+            if (enabled) {
+                setShuffleFn(true, true);
+            } else {
+                setShuffleFn(false);
+            }
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        throw new Error("PlayState.setShuffle() not available in this runtime.");
+    }
+
+    public setRepeatMode(mode: RepeatMode): void {
+        const runtimeMode = toRuntimeRepeatMode(mode);
+        const setRepeatFn = getFn(PlayState, "setRepeatMode");
+        if (setRepeatFn) {
+            setRepeatFn(runtimeMode);
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        const actions = asRecord(asRecord(redux).actions);
+        const setRepeatAction = getFn(actions, "playQueue/SET_REPEAT_MODE");
+        if (setRepeatAction) {
+            setRepeatAction(runtimeMode);
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        throw new Error("No repeatMode action found in this runtime. Check luna.d.ts.");
     }
 
     public pause(): void {
@@ -295,7 +649,18 @@ export class TidalAdapter {
     }
 
     public resume(): void {
-        PlayState.play();
+        const playFn = getFn(PlayState, "play");
+        if (playFn) {
+            playFn();
+            return;
+        }
+        const actions = asRecord(asRecord(redux).actions);
+        const playAction = getFn(actions, "playbackControls/PLAY");
+        if (playAction) {
+            playAction();
+            return;
+        }
+        throw new Error("Play action not found in this runtime.");
     }
 
     public togglePlay(): void {
@@ -306,34 +671,54 @@ export class TidalAdapter {
         }
     }
 
-    public removeTrack(trackId: string): boolean {
+    public playNow(trackId: string): boolean {
         const targetId = String(trackId).trim();
-        const playStateRec = asRecord(PlayState);
-        let playQueue = asRecord(playStateRec.playQueue);
+        const { elements, currentIndex } = this.readPlayQueue();
+        if (!elements) {
+            throw new Error("playQueue.elements not available in this runtime.");
+        }
 
-        if (!Array.isArray(playQueue.elements)) {
-            const store = asRecord(asRecord(redux).store);
-            const getState = getFn(store, "getState");
-            if (getState) {
-                playQueue = asRecord(asRecord(getState()).playQueue);
+        let targetIdx = -1;
+        for (let i = currentIndex + 1; i < elements.length; i += 1) {
+            if (extractElementTrackId(elements[i]) === targetId) {
+                targetIdx = i;
+                break;
             }
         }
 
-        const elements = Array.isArray(playQueue.elements) ? playQueue.elements : null;
+        if (targetIdx === -1) {
+            return false;
+        }
+
+        const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
+        if (updatePlayQueue) {
+            updatePlayQueue({ currentIndex: targetIdx });
+            return true;
+        }
+
+        const moveTo = getFn(PlayState, "moveTo");
+        if (moveTo) {
+            moveTo(targetIdx);
+            return true;
+        }
+
+        throw new Error("PlayState.updatePlayQueue() or PlayState.moveTo() not available in this runtime.");
+    }
+
+    public removeTrack(trackId: string): boolean {
+        const targetId = String(trackId).trim();
+        const { elements, currentIndex } = this.readPlayQueue();
         const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
 
         if (!elements || !updatePlayQueue) {
             throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
         }
 
-        const currentIndex = typeof playQueue.currentIndex === "number" ? playQueue.currentIndex : -1;
         let removeIdx = -1;
 
         // Only match upcoming items after the currently playing track
         for (let i = currentIndex + 1; i < elements.length; i += 1) {
-            const el = asRecord(elements[i]);
-            const mediaItemId = el.mediaItemId ?? asRecord(el.mediaItem).id ?? el.id;
-            if (mediaItemId !== undefined && mediaItemId !== null && String(mediaItemId) === targetId) {
+            if (extractElementTrackId(elements[i]) === targetId) {
                 removeIdx = i;
                 break;
             }
@@ -344,6 +729,60 @@ export class TidalAdapter {
         }
 
         const nextElements = elements.filter((_, idx) => idx !== removeIdx);
+        updatePlayQueue({ elements: nextElements });
+        return true;
+    }
+
+    public reorderUpcoming(orderedTrackIds: string[]): boolean {
+        const { elements, currentIndex } = this.readPlayQueue();
+        const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
+
+        if (!elements || !updatePlayQueue) {
+            throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
+        }
+
+        const wantedIds = orderedTrackIds.map((id) => String(id).trim());
+        const remainingCounts = new Map<string, number>();
+        for (const id of wantedIds) {
+            remainingCounts.set(id, (remainingCounts.get(id) ?? 0) + 1);
+        }
+
+        // Capture only as many upcoming occurrences per trackId as requested so extra manual duplicates stay put
+        const matchedSlots: number[] = [];
+        const matchedById = new Map<string, unknown[]>();
+
+        for (let i = currentIndex + 1; i < elements.length; i += 1) {
+            const id = extractElementTrackId(elements[i]);
+            if (!id) continue;
+            const remaining = remainingCounts.get(id) ?? 0;
+            if (remaining <= 0) continue;
+
+            remainingCounts.set(id, remaining - 1);
+            matchedSlots.push(i);
+            const bucket = matchedById.get(id) ?? [];
+            bucket.push(elements[i]);
+            matchedById.set(id, bucket);
+        }
+
+        if (matchedSlots.length === 0) {
+            return false;
+        }
+
+        const reordered: unknown[] = [];
+        for (const id of wantedIds) {
+            const next = matchedById.get(id)?.shift();
+            if (next !== undefined) {
+                reordered.push(next);
+            }
+        }
+
+        const nextElements = [...elements];
+        matchedSlots.forEach((slotIdx, i) => {
+            if (reordered[i] !== undefined) {
+                nextElements[slotIdx] = reordered[i];
+            }
+        });
+
         updatePlayQueue({ elements: nextElements });
         return true;
     }

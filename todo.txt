@@ -2,6 +2,8 @@ track time number and bar on site and in tauri app doesnt updateafter scrolling 
 the song has to be paused and unpaused, and it resyncs the time (and the lyrics)
 
 admin webpage with full control
-+ rearrange the queue, both on admin page, and on the tauri app
++ able to rearrange the queue, both on admin page, and on the tauri app
+
+enhance the tauri app will full player controls
 
 fix the probable security problems

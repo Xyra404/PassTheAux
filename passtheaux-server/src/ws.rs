@@ -8,14 +8,20 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
-use crate::protocol::{BridgeEvent, GuestMessage, HostCommand, ServerMessage};
+use crate::protocol::{now_ms, BridgeEvent, GuestMessage, HostCommand, ServerMessage};
 use crate::state::{AppState, WsOut};
 
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_PREAUTH_BRIDGES: usize = 8;
+
+static PREAUTH_BRIDGE_SLOTS: Semaphore = Semaphore::const_new(MAX_PREAUTH_BRIDGES);
 
 #[derive(Debug, Deserialize)]
 pub struct WsParams {
@@ -56,11 +62,26 @@ pub async fn ws_handler(
             }
             ws.on_upgrade(move |socket| handle_host(socket, state))
         }
-        "bridge" => ws.on_upgrade(move |socket| handle_bridge(socket, state)),
+        "bridge" => {
+            let Ok(permit) = PREAUTH_BRIDGE_SLOTS.try_acquire() else {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many pending bridge connections",
+                )
+                    .into_response();
+            };
+            ws.on_upgrade(move |socket| handle_bridge(socket, state, permit))
+        }
         "guest" => {
             let Some(room) = params.room.map(|r| r.trim().to_uppercase()) else {
                 return (StatusCode::BAD_REQUEST, "Missing room query parameter").into_response();
             };
+            if room.is_empty()
+                || room.len() > 16
+                || !room.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return (StatusCode::BAD_REQUEST, "Invalid room code format").into_response();
+            }
             if !state.room_matches(&room).await {
                 return (StatusCode::NOT_FOUND, "Invalid or expired room code").into_response();
             }
@@ -70,22 +91,38 @@ pub async fn ws_handler(
     }
 }
 
-fn spawn_writer(mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>) -> (mpsc::UnboundedSender<WsOut>, tokio::task::JoinHandle<()>) {
+fn spawn_writer(
+    mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
+) -> (mpsc::UnboundedSender<WsOut>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<WsOut>();
 
     let handle = tokio::spawn(async move {
-        while let Some(item) = rx.recv().await {
-            match item {
-                WsOut::Text(text) => {
-                    if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                        break;
+        let mut ping_interval = tokio::time::interval(PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ping_interval.tick().await;
+
+        loop {
+            tokio::select! {
+                item = rx.recv() => {
+                    match item {
+                        Some(WsOut::Text(text)) => {
+                            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(WsOut::Close(reason)) => {
+                            let err = ServerMessage::Error { message: reason }.to_json();
+                            let _ = ws_tx.send(Message::Text(err.into())).await;
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            break;
+                        }
+                        None => break,
                     }
                 }
-                WsOut::Close(reason) => {
-                    let err = ServerMessage::Error { message: reason }.to_json();
-                    let _ = ws_tx.send(Message::Text(err.into())).await;
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    break;
+                _ = ping_interval.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -106,7 +143,20 @@ async fn handle_host(socket: WebSocket, state: Arc<AppState>) {
 
     state.register_host(conn_id, tx.clone()).await;
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(e))) => {
+                debug!(conn_id, error = %e, "host ws receive error");
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                debug!(conn_id, "host ws idle timeout");
+                break;
+            }
+        };
+
         match msg {
             Message::Text(text) => {
                 let cmd: HostCommand = match serde_json::from_str(text.as_str()) {
@@ -171,20 +221,32 @@ async fn handle_host(socket: WebSocket, state: Arc<AppState>) {
     finish_writer(tx, writer).await;
 }
 
-async fn handle_bridge(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_bridge(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    auth_permit: SemaphorePermit<'static>,
+) {
     let conn_id = state.next_id();
     let (ws_tx, mut ws_rx) = socket.split();
     let (tx, writer) = spawn_writer(ws_tx);
 
     // Phase 1: Require auth frame within deadline (ignore early telemetry frames).
+    let mut auth_permit = Some(auth_permit);
     let deadline = tokio::time::Instant::now() + BRIDGE_AUTH_TIMEOUT;
     let mut authenticated = false;
 
     loop {
-        let next_msg = tokio::time::timeout_at(deadline, ws_rx.next()).await;
-        let Ok(Some(Ok(msg))) = next_msg else {
-            let _ = tx.send(WsOut::Close("Bridge auth timed out.".to_string()));
-            break;
+        let msg = match tokio::time::timeout_at(deadline, ws_rx.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(e))) => {
+                debug!(conn_id, error = %e, "bridge pre-auth ws receive error");
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let _ = tx.send(WsOut::Close("Bridge auth timed out.".to_string()));
+                break;
+            }
         };
 
         match msg {
@@ -193,6 +255,7 @@ async fn handle_bridge(socket: WebSocket, state: Arc<AppState>) {
                     if tokens_match(token.trim(), &state.config.bridge_token) {
                         state.register_bridge(conn_id, tx.clone()).await;
                         authenticated = true;
+                        drop(auth_permit.take());
                         break;
                     }
                     warn!(conn_id, "bridge presented invalid token");
@@ -221,7 +284,20 @@ async fn handle_bridge(socket: WebSocket, state: Arc<AppState>) {
     }
 
     // Phase 2: Authenticated bridge event loop.
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(e))) => {
+                debug!(conn_id, error = %e, "bridge ws receive error");
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                warn!(conn_id, "bridge ws idle timeout");
+                break;
+            }
+        };
+
         match msg {
             Message::Text(text) => match serde_json::from_str::<BridgeEvent>(text.as_str()) {
                 Ok(BridgeEvent::Auth { .. }) => {
@@ -230,16 +306,19 @@ async fn handle_bridge(socket: WebSocket, state: Arc<AppState>) {
                 Ok(BridgeEvent::Ping) => {
                     let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
                 }
-                Ok(BridgeEvent::NowPlaying { now_playing }) => {
+                Ok(BridgeEvent::NowPlaying { mut now_playing }) => {
+                    if let Some(np) = now_playing.as_mut() {
+                        np.updated_at_ms = now_ms();
+                    }
                     state.update_now_playing(now_playing).await;
                 }
                 Ok(BridgeEvent::PlaybackState {
                     is_playing,
                     progress_ms,
-                    updated_at_ms,
+                    updated_at_ms: _,
                 }) => {
                     state
-                        .update_playback_state(is_playing, progress_ms, updated_at_ms)
+                        .update_playback_state(is_playing, progress_ms, now_ms())
                         .await;
                 }
                 Ok(BridgeEvent::Ack {
@@ -281,7 +360,20 @@ async fn handle_guest(socket: WebSocket, state: Arc<AppState>, room_code: String
         return;
     }
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(e))) => {
+                debug!(conn_id, error = %e, "guest ws receive error");
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                debug!(conn_id, "guest ws idle timeout");
+                break;
+            }
+        };
+
         match msg {
             Message::Text(text) => match serde_json::from_str::<GuestMessage>(text.as_str()) {
                 Ok(GuestMessage::Join { name, client_id }) => {
