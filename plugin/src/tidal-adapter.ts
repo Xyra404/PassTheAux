@@ -809,6 +809,32 @@ export class TidalAdapter {
         throw new Error("No mute action found in this runtime. Check luna.d.ts.");
     }
 
+    public setMuted(muted: boolean): void {
+        const setMuteFn = getFn(PlayState, "setMute") ?? getFn(PlayState, "setMuted");
+        if (setMuteFn) {
+            setMuteFn(muted);
+            this.emitPlayerStateIfChanged();
+            return;
+        }
+
+        const current = this.getPlayerState().muted;
+        if (current === null) {
+            throw new Error("Cannot set mute state because the current mute state is unknown.");
+        }
+        if (current === muted) {
+            return;
+        }
+
+        const toggleMuteFn =
+            getFn(PlayState, "toggleMute") ??
+            getFn(asRecord(asRecord(redux).actions), "playbackControls/TOGGLE_MUTE");
+        if (!toggleMuteFn) {
+            throw new Error("No mute action found in this runtime. Check luna.d.ts.");
+        }
+        toggleMuteFn();
+        this.emitPlayerStateIfChanged();
+    }
+
     public setShuffle(enabled: boolean): void {
         const setShuffleFn = getFn(PlayState, "setShuffle");
         if (setShuffleFn) {
@@ -933,6 +959,67 @@ export class TidalAdapter {
         }
 
         throw new Error("PlayState.updatePlayQueue() or PlayState.moveTo() not available in this runtime.");
+    }
+
+    public async playTrack(trackId: string): Promise<"queue" | "direct" | "play_next"> {
+        const targetId = String(trackId).trim();
+        if (!TRACK_ID_RE.test(targetId)) {
+            throw new Error("Invalid track ID.");
+        }
+
+        const parsedId = parseTrackId(targetId);
+        if (parsedId === null) {
+            throw new Error("Invalid track ID.");
+        }
+        const { elements, currentIndex } = this.readPlayQueue();
+        if (elements) {
+            const targetIdx = elements.findIndex(
+                (element) => extractElementTrackId(element) === targetId
+            );
+            if (targetIdx >= currentIndex && targetIdx >= 0) {
+                const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
+                if (updatePlayQueue) {
+                    await updatePlayQueue({ currentIndex: targetIdx });
+                } else {
+                    const moveTo = getFn(PlayState, "moveTo");
+                    if (!moveTo) {
+                        throw new Error(
+                            "No PlayState.updatePlayQueue() or PlayState.moveTo() API is available."
+                        );
+                    }
+                    await moveTo(targetIdx);
+                }
+                const playFn = getFn(PlayState, "play");
+                if (playFn) {
+                    await playFn();
+                } else {
+                    this.resume();
+                }
+                return "queue";
+            }
+        }
+
+        const directPlay = getFn(PlayState, "play");
+        if (directPlay) {
+            await directPlay(parsedId);
+            return "direct";
+        }
+
+        const playNext = getFn(PlayState, "playNext");
+        if (playNext) {
+            await playNext(parsedId);
+            this.skip();
+            return "play_next";
+        }
+
+        const actions = asRecord(asRecord(redux).actions);
+        const addNext = getFn(actions, "playQueue/ADD_NEXT");
+        if (addNext) {
+            await addNext({ mediaItemIds: [parsedId], context: { type: "UNKNOWN" } });
+            this.skip();
+            return "play_next";
+        }
+        throw new Error("No direct play or play-next API is available in this runtime.");
     }
 
     public async removeTrack(trackId: string): Promise<boolean> {

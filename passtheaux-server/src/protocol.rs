@@ -124,7 +124,7 @@ where
     let ids = Vec::<String>::deserialize(deserializer)?;
     if ids.len() > MAX_REORDER_ITEMS {
         return Err(serde::de::Error::custom(format!(
-            "orderedQueueItemIds must contain at most {MAX_REORDER_ITEMS} items"
+            "queue order must contain at most {MAX_REORDER_ITEMS} items"
         )));
     }
 
@@ -143,6 +143,23 @@ where
         &String::deserialize(deserializer)?,
         MAX_ID_CHARS,
     ))
+}
+
+fn deserialize_track_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let id = String::deserialize(deserializer)?;
+    if !id.is_empty()
+        && id.len() <= MAX_TRACK_ID_CHARS
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        Ok(id)
+    } else {
+        Err(serde::de::Error::custom("invalid trackId"))
+    }
 }
 
 fn deserialize_opt_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -253,12 +270,42 @@ pub struct RoomState {
     pub player_state: Option<PlayerState>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSettings {
+    pub max_queue_len: usize,
+    pub add_cooldown_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestInfo {
+    pub conn_id: u64,
+    pub name: Option<String>,
+    pub ip: Option<String>,
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminState {
+    pub room: RoomState,
+    pub host_count: usize,
+    pub settings: AdminSettings,
+    pub guests: Vec<GuestInfo>,
+    pub banned_ips: Vec<String>,
+    pub banned_clients: Vec<String>,
+}
+
 /// Server -> Host / Bridge / Guest WebSocket messages
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     StateSync {
         state: RoomState,
+    },
+    AdminSync {
+        state: AdminState,
     },
     Error {
         message: String,
@@ -289,12 +336,22 @@ pub enum ServerMessage {
     CmdSetVolume {
         volume: u8,
     },
+    CmdSetMuted {
+        muted: bool,
+    },
     CmdToggleMute,
     CmdSetShuffle {
         enabled: bool,
     },
     CmdSetRepeatMode {
         mode: RepeatMode,
+    },
+    CmdSetRepeat {
+        mode: RepeatMode,
+    },
+    CmdPlayTrack {
+        #[serde(rename = "trackId")]
+        track_id: String,
     },
     CmdPlayNow {
         #[serde(rename = "trackId")]
@@ -368,6 +425,76 @@ pub enum HostCommand {
     Ping,
 }
 
+/// Admin console commands. This is intentionally separate from HostCommand so
+/// native host clients cannot invoke moderation or runtime-setting operations.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AdminCommand {
+    Ping,
+    RequestSync,
+    Previous,
+    Skip,
+    Pause,
+    Play,
+    SetShuffle {
+        enabled: bool,
+    },
+    SetRepeat {
+        mode: RepeatMode,
+    },
+    SetMuted {
+        muted: bool,
+    },
+    Seek {
+        #[serde(rename = "positionMs", deserialize_with = "deserialize_clamped_ms")]
+        position_ms: u64,
+    },
+    SetVolume {
+        #[serde(deserialize_with = "deserialize_volume")]
+        volume: u8,
+    },
+    StartRoom,
+    EndRoom,
+    SetLocked {
+        locked: bool,
+    },
+    RegenerateCode,
+    UpdateLimits {
+        #[serde(rename = "maxQueueLen")]
+        max_queue_len: usize,
+        #[serde(rename = "addCooldownSecs")]
+        add_cooldown_secs: u64,
+    },
+    ClearQueue,
+    RemoveTrack {
+        #[serde(rename = "queueItemId", deserialize_with = "deserialize_id")]
+        queue_item_id: String,
+    },
+    ReorderQueue {
+        #[serde(rename = "queueItemIds", deserialize_with = "deserialize_reorder_ids")]
+        queue_item_ids: Vec<String>,
+    },
+    PlayTrack {
+        #[serde(rename = "trackId", deserialize_with = "deserialize_track_id")]
+        track_id: String,
+    },
+    KickGuest {
+        #[serde(rename = "connId")]
+        conn_id: u64,
+    },
+    BanGuest {
+        #[serde(rename = "connId")]
+        conn_id: u64,
+    },
+    UnbanIp {
+        ip: String,
+    },
+    UnbanClient {
+        #[serde(rename = "clientId", deserialize_with = "deserialize_id")]
+        client_id: String,
+    },
+}
+
 /// Bridge (TidaLuna plugin) -> Server WebSocket messages
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -435,7 +562,9 @@ pub enum GuestMessage {
 
 #[cfg(test)]
 mod tests {
-    use super::{BridgeEvent, HostCommand, PlayerState, RepeatMode, MAX_REORDER_ITEMS};
+    use super::{
+        AdminCommand, BridgeEvent, HostCommand, PlayerState, RepeatMode, MAX_REORDER_ITEMS,
+    };
 
     #[test]
     fn playback_state_defaults_seek_marker_for_older_bridges() {
@@ -544,5 +673,67 @@ mod tests {
             RepeatMode::One
         );
         assert_eq!(serde_json::to_string(&RepeatMode::Off).unwrap(), r#""off""#);
+    }
+
+    #[test]
+    fn admin_repeat_muted_and_play_track_fields_match_wire_names() {
+        let repeat: AdminCommand =
+            serde_json::from_str(r#"{"type":"set_repeat","mode":"one"}"#).unwrap();
+        let muted: AdminCommand =
+            serde_json::from_str(r#"{"type":"set_muted","muted":true}"#).unwrap();
+        let play_track: AdminCommand =
+            serde_json::from_str(r#"{"type":"play_track","trackId":"abc_123"}"#).unwrap();
+
+        assert!(matches!(
+            repeat,
+            AdminCommand::SetRepeat {
+                mode: RepeatMode::One
+            }
+        ));
+        assert!(matches!(muted, AdminCommand::SetMuted { muted: true }));
+        assert!(matches!(
+            play_track,
+            AdminCommand::PlayTrack { track_id } if track_id == "abc_123"
+        ));
+        assert!(serde_json::from_str::<AdminCommand>(
+            r#"{"type":"play_track","trackId":"bad id"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn admin_reorder_uses_queue_item_ids_and_rejects_more_than_500() {
+        let command: AdminCommand =
+            serde_json::from_str(r#"{"type":"reorder_queue","queueItemIds":[" q1 ","q2"]}"#)
+                .unwrap();
+        assert!(matches!(
+            command,
+            AdminCommand::ReorderQueue { queue_item_ids }
+                if queue_item_ids == ["q1", "q2"]
+        ));
+
+        let ids = vec!["x"; MAX_REORDER_ITEMS + 1];
+        let raw = serde_json::json!({
+            "type": "reorder_queue",
+            "queueItemIds": ids
+        })
+        .to_string();
+        assert!(serde_json::from_str::<AdminCommand>(&raw).is_err());
+    }
+
+    #[test]
+    fn admin_seek_and_volume_are_clamped() {
+        let seek: AdminCommand =
+            serde_json::from_str(r#"{"type":"seek","positionMs":30000000}"#).unwrap();
+        let volume: AdminCommand =
+            serde_json::from_str(r#"{"type":"set_volume","volume":250}"#).unwrap();
+
+        assert!(matches!(
+            seek,
+            AdminCommand::Seek {
+                position_ms: 21_600_000
+            }
+        ));
+        assert!(matches!(volume, AdminCommand::SetVolume { volume: 100 }));
     }
 }

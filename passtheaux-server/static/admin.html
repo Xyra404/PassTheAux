@@ -767,6 +767,7 @@
 
                     try {
                         const check = await fetch("/api/admin/session", { credentials: "same-origin" });
+                        if (stopWs) return;
                         if (check.status === 401 || check.status === 404) {
                             showLogin("Session expired. Sign in again.");
                             return;
@@ -774,6 +775,7 @@
                     } catch {
                         // Retry WS with backoff when server is temporarily unreachable.
                     }
+                    if (stopWs) return;
 
                     const jitter = Math.floor(Math.random() * 400);
                     reconnectTimer = setTimeout(connectWs, reconnectDelay + jitter);
@@ -790,7 +792,8 @@
                     !incomingNp ||
                     prevNp.track.trackId !== incomingNp.track.trackId ||
                     prevNp.progressMs !== incomingNp.progressMs ||
-                    prevNp.isPlaying !== incomingNp.isPlaying;
+                    prevNp.isPlaying !== incomingNp.isPlaying ||
+                    prevNp.seekRevision !== incomingNp.seekRevision;
                 const normalizedNp = incomingNp
                     ? { ...incomingNp, updatedAtMs: changed ? Date.now() : prevNp.updatedAtMs }
                     : null;
@@ -831,12 +834,18 @@
                 // Player controls
                 const ps = room.playerState || {};
                 const canControl = bridgeOnline;
+                if (!canControl) {
+                    seekDragging = false;
+                    volumeDragging = false;
+                    clearTimeout(volumeTimer);
+                    volumeTimer = null;
+                }
                 prevBtn.disabled = !canControl;
                 playPauseBtn.disabled = !canControl;
                 skipBtn.disabled = !canControl;
                 shuffleBtn.disabled = !canControl;
                 repeatBtn.disabled = !canControl;
-                muteBtn.disabled = !canControl;
+                muteBtn.disabled = !canControl || typeof ps.muted !== "boolean";
                 volumeSlider.disabled = !canControl;
 
                 playPauseBtn.textContent = normalizedNp && normalizedNp.isPlaying ? "Pause" : "Play";
@@ -856,7 +865,8 @@
                 repeatBtn.classList.toggle("active", repeatMode !== "off");
 
                 const muted = ps.muted === true;
-                muteBtn.textContent = muted ? "Unmute" : "Mute";
+                muteBtn.textContent =
+                    typeof ps.muted !== "boolean" ? "Mute unavailable" : muted ? "Unmute" : "Mute";
                 muteBtn.classList.toggle("warn", muted);
 
                 if (!volumeDragging && typeof ps.volume === "number") {
@@ -879,6 +889,7 @@
                     empty.textContent = "Nothing playing right now.";
                     nowPlayingBox.replaceChildren(empty);
                     seekSlider.disabled = true;
+                    seekDragging = false;
                     seekSlider.value = "0";
                     seekCur.textContent = "0:00";
                     seekDur.textContent = "0:00";
@@ -904,6 +915,7 @@
                 const dur = np.track.durationMs || 0;
                 seekDur.textContent = formatMs(dur);
                 seekSlider.disabled = !canControl || dur <= 0;
+                if (seekSlider.disabled) seekDragging = false;
                 seekSlider.max = String(Math.max(1, dur));
                 tickProgress();
             }
@@ -1270,10 +1282,21 @@
             });
             volumeSlider.addEventListener("change", () => {
                 clearTimeout(volumeTimer);
+                volumeTimer = null;
                 const val = Number(volumeSlider.value);
                 volumeDragging = false;
                 sendCmd({ type: "set_volume", volume: val });
             });
+            function clearSliderDragging() {
+                seekDragging = false;
+                volumeDragging = false;
+                clearTimeout(volumeTimer);
+                volumeTimer = null;
+            }
+            ["pointerup", "pointercancel", "touchend"].forEach((eventName) => {
+                window.addEventListener(eventName, clearSliderDragging);
+            });
+            window.addEventListener("blur", clearSliderDragging);
 
             roomToggleBtn.addEventListener("click", () => {
                 const hasRoom = Boolean(currentAdminState && currentAdminState.room && currentAdminState.room.roomCode);
@@ -1301,12 +1324,26 @@
             });
             limitsForm.addEventListener("submit", (e) => {
                 e.preventDefault();
-                sendCmd({
+                const maxQueueLen = Number(maxQueueInput.value);
+                const addCooldownSecs = Number(cooldownInput.value);
+                if (
+                    !Number.isInteger(maxQueueLen) ||
+                    maxQueueLen < 1 ||
+                    maxQueueLen > 500 ||
+                    !Number.isInteger(addCooldownSecs) ||
+                    addCooldownSecs < 0 ||
+                    addCooldownSecs > 300
+                ) {
+                    showToast("Queue limit must be 1..=500 and cooldown 0..=300 seconds.", true);
+                    return;
+                }
+                if (sendCmd({
                     type: "update_limits",
-                    maxQueueLen: Number(maxQueueInput.value),
-                    addCooldownSecs: Number(cooldownInput.value)
-                });
-                showToast("Limits updated.");
+                    maxQueueLen,
+                    addCooldownSecs
+                })) {
+                    showToast("Limits updated.");
+                }
             });
             clearQueueBtn.addEventListener("click", () => {
                 if (confirm("Remove every track from the queue?")) {

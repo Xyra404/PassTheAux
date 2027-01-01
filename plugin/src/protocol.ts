@@ -39,9 +39,12 @@ export type ServerBridgeMessage =
     | { type: "cmd_previous" }
     | { type: "cmd_seek"; positionMs: number }
     | { type: "cmd_set_volume"; volume: number }
+    | { type: "cmd_set_muted"; muted: boolean }
     | { type: "cmd_toggle_mute" }
     | { type: "cmd_set_shuffle"; enabled: boolean }
+    | { type: "cmd_set_repeat"; mode: RepeatMode }
     | { type: "cmd_set_repeat_mode"; mode: RepeatMode }
+    | { type: "cmd_play_track"; trackId: string }
     | { type: "cmd_play_now"; trackId: string; queueItemId?: string }
     | { type: "cmd_queue_reorder"; orderedTrackIds: string[]; requestId?: string }
     | { type: "cmd_request_sync" }

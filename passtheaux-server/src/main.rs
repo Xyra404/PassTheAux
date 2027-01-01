@@ -1,3 +1,4 @@
+mod admin_auth;
 mod config;
 mod http;
 mod protocol;
@@ -17,6 +18,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -71,6 +73,11 @@ async fn main() {
     if config.tidal_client_id.is_some() ^ config.tidal_client_secret.is_some() {
         warn!("Only one of TIDAL_CLIENT_ID / TIDAL_CLIENT_SECRET is set; catalog search remains disabled until both are set");
     }
+    if config.admin_enabled() {
+        info!("Admin console enabled");
+    } else {
+        info!("Admin console disabled");
+    }
     if !enable_hsts && !is_loopback_bind(&bind_addr) {
         warn!(
             "PUBLIC_BASE_URL uses http:// while binding to {bind_addr}; use HTTPS in production to protect tokens and guest traffic"
@@ -98,15 +105,36 @@ async fn main() {
     );
 
     let state = Arc::new(AppState::new(config, tidal));
+    let cleanup_state = Arc::clone(&state);
+    let (cleanup_stop_tx, mut cleanup_stop_rx) = watch::channel(false);
+    let cleanup_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => cleanup_state.cleanup_expired_admin_sessions().await,
+                result = cleanup_stop_rx.changed() => {
+                    if result.is_err() || *cleanup_stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
     let mut app = Router::new()
         .route("/", get(http::root_redirect))
         .route("/healthz", get(http::healthz))
         .route("/join", get(http::join_page))
+        .route("/admin", get(http::admin_page))
         .route("/ws", get(ws::ws_handler))
         .route("/api/room", get(http::get_room))
         .route("/api/search", get(http::search))
         .route("/api/queue/add", post(http::queue_add))
+        .route("/api/admin/session", get(http::admin_session))
+        .route("/api/admin/login", post(http::admin_login))
+        .route("/api/admin/logout", post(http::admin_logout))
+        .route("/api/admin/search", get(http::admin_search))
+        .route("/api/admin/queue/add", post(http::admin_queue_add))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -146,13 +174,18 @@ async fn main() {
 
     info!("PassTheAux server listening on http://{bind_addr}");
 
+    let stop_cleanup = async move {
+        shutdown_signal().await;
+        let _ = cleanup_stop_tx.send(true);
+    };
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(stop_cleanup)
     .await
     .expect("server error");
+    let _ = cleanup_task.await;
 }
 
 async fn apply_security_headers(
@@ -160,7 +193,9 @@ async fn apply_security_headers(
     req: Request,
     next: Next,
 ) -> Response {
-    let is_api_path = req.uri().path().starts_with("/api/");
+    let path = req.uri().path();
+    let is_api_path = path.starts_with("/api/");
+    let is_admin_page = path == "/admin";
     let mut res = next.run(req).await;
 
     if res.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -193,7 +228,7 @@ async fn apply_security_headers(
         );
     }
 
-    if is_api_path && !headers.contains_key(header::CACHE_CONTROL) {
+    if (is_api_path || is_admin_page) && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
 

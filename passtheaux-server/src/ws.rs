@@ -15,8 +15,9 @@ use tokio::sync::{mpsc, watch, Semaphore, SemaphorePermit};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 
+use crate::admin_auth::{check_admin_origin, extract_session_cookie, ADMIN_SESSION_COOKIE};
 use crate::http::extract_client_ip;
-use crate::protocol::{BridgeEvent, GuestMessage, HostCommand, ServerMessage};
+use crate::protocol::{AdminCommand, BridgeEvent, GuestMessage, HostCommand, ServerMessage};
 use crate::state::{ip_rate_key, AppState, GuestRejectReason, WsOut};
 
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -35,6 +36,8 @@ const WS_UPGRADE_RL_WINDOW: Duration = Duration::from_secs(60);
 const GUEST_MSG_RL_MAX: usize = 30;
 const GUEST_MSG_RL_WINDOW: Duration = Duration::from_secs(10);
 const GUEST_SYNC_COOLDOWN: Duration = Duration::from_secs(1);
+const ADMIN_MSG_RL_MAX: usize = 120;
+const ADMIN_MSG_RL_WINDOW: Duration = Duration::from_secs(10);
 
 static PREAUTH_BRIDGE_SLOTS: Semaphore = Semaphore::const_new(MAX_PREAUTH_BRIDGES);
 static PREAUTH_BRIDGES_BY_IP: LazyLock<Mutex<HashMap<IpAddr, usize>>> =
@@ -209,7 +212,28 @@ pub async fn ws_handler(
             if !state.room_matches(&room).await {
                 return (StatusCode::NOT_FOUND, "Invalid or expired room code").into_response();
             }
+            if state.is_ip_banned(client_ip).await {
+                return (StatusCode::FORBIDDEN, "You are banned from this room").into_response();
+            }
             ws.on_upgrade(move |socket| handle_guest(socket, state, room, client_ip))
+        }
+        "admin" => {
+            if !state.config.admin_enabled() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if !check_admin_origin(&headers, &state.config) {
+                warn!(ip = %client_ip, "rejected admin ws upgrade with missing or disallowed Origin");
+                return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+            }
+            let identity = extract_session_cookie(&headers, ADMIN_SESSION_COOKIE)
+                .and_then(|token| state.admin_auth.validate_session(&token));
+            let Some(identity) = identity else {
+                return (StatusCode::UNAUTHORIZED, "Session expired. Sign in again.")
+                    .into_response();
+            };
+            ws.on_upgrade(move |socket| {
+                handle_admin(socket, state, identity.username, identity.session_hash)
+            })
         }
         _ => (StatusCode::BAD_REQUEST, "Unknown role").into_response(),
     }
@@ -265,7 +289,7 @@ fn spawn_writer(
 async fn forward_to_bridge(state: &AppState, message: ServerMessage) {
     if !state.send_to_bridge(&message).await {
         state
-            .send_to_hosts(&ServerMessage::Error {
+            .send_to_hosts_and_admins(&ServerMessage::Error {
                 message: "Tidal bridge is not connected.".to_string(),
             })
             .await;
@@ -556,6 +580,7 @@ async fn handle_guest(
             GuestRejectReason::InvalidRoom => "Invalid or expired room code.",
             GuestRejectReason::ServerFull => "Server guest limit reached. Try again later.",
             GuestRejectReason::TooManyFromIp => "Too many connections from your network.",
+            GuestRejectReason::Banned => "You are banned from this room.",
         };
         let _ = tx.send(WsOut::Close(close_msg.to_string()));
         finish_writer(tx, writer).await;
@@ -632,5 +657,150 @@ async fn handle_guest(
     }
 
     state.unregister_guest(conn_id).await;
+    finish_writer(tx, writer).await;
+}
+
+async fn handle_admin(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    _username: String,
+    session_hash: [u8; 32],
+) {
+    let conn_id = state.next_id();
+    let (ws_tx, mut ws_rx) = socket.split();
+    let (tx, mut closed_rx, writer) = spawn_writer(ws_tx);
+    state
+        .register_admin(conn_id, session_hash, tx.clone())
+        .await;
+
+    let mut msg_times: VecDeque<Instant> = VecDeque::new();
+    let mut session_check = tokio::time::interval(Duration::from_secs(10));
+    session_check.tick().await;
+
+    loop {
+        let msg = tokio::select! {
+            _ = closed_rx.changed() => break,
+            _ = session_check.tick() => {
+                if !state.admin_auth.is_session_active(&session_hash) {
+                    let _ = tx.send(WsOut::Close("Session expired. Sign in again.".to_string()));
+                    break;
+                }
+                continue;
+            }
+            result = tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()) => match result {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(err))) => {
+                    debug!(conn_id, error = %err, "admin ws receive error");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    debug!(conn_id, "admin ws idle timeout");
+                    break;
+                }
+            }
+        };
+
+        if !state.admin_auth.is_session_active(&session_hash) {
+            let _ = tx.send(WsOut::Close("Session expired. Sign in again.".to_string()));
+            break;
+        }
+
+        match msg {
+            Message::Text(text) => {
+                let now = Instant::now();
+                while msg_times
+                    .front()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) >= ADMIN_MSG_RL_WINDOW)
+                {
+                    msg_times.pop_front();
+                }
+                if msg_times.len() >= ADMIN_MSG_RL_MAX {
+                    let _ = tx.send(WsOut::Close("Admin rate limit exceeded.".to_string()));
+                    break;
+                }
+                msg_times.push_back(now);
+
+                let cmd: AdminCommand = match serde_json::from_str(text.as_str()) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        warn!(conn_id, error = %err, "invalid admin command JSON");
+                        let _ = tx.send(WsOut::Text(
+                            ServerMessage::Error {
+                                message: "Invalid admin command payload.".to_string(),
+                            }
+                            .to_json(),
+                        ));
+                        continue;
+                    }
+                };
+
+                match cmd {
+                    AdminCommand::Ping => {
+                        let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
+                    }
+                    AdminCommand::RequestSync => {
+                        state.send_admin_sync(conn_id).await;
+                        let _ = state.send_to_bridge(&ServerMessage::CmdRequestSync).await;
+                    }
+                    AdminCommand::Previous => {
+                        forward_to_bridge(&state, ServerMessage::CmdPrevious).await;
+                    }
+                    AdminCommand::Skip => {
+                        forward_to_bridge(&state, ServerMessage::CmdSkip).await;
+                    }
+                    AdminCommand::Pause => {
+                        forward_to_bridge(&state, ServerMessage::CmdPause).await;
+                    }
+                    AdminCommand::Play => {
+                        forward_to_bridge(&state, ServerMessage::CmdPlay).await;
+                    }
+                    AdminCommand::SetShuffle { enabled } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetShuffle { enabled }).await;
+                    }
+                    AdminCommand::SetRepeat { mode } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetRepeat { mode }).await;
+                    }
+                    AdminCommand::SetMuted { muted } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetMuted { muted }).await;
+                    }
+                    AdminCommand::Seek { position_ms } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSeek { position_ms }).await;
+                    }
+                    AdminCommand::SetVolume { volume } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetVolume { volume }).await;
+                    }
+                    AdminCommand::StartRoom => state.start_room().await,
+                    AdminCommand::EndRoom => state.end_room().await,
+                    AdminCommand::SetLocked { locked } => state.set_locked(locked).await,
+                    AdminCommand::RegenerateCode => state.regenerate_code().await,
+                    AdminCommand::UpdateLimits {
+                        max_queue_len,
+                        add_cooldown_secs,
+                    } => state.update_limits(max_queue_len, add_cooldown_secs).await,
+                    AdminCommand::ClearQueue => state.clear_queue().await,
+                    AdminCommand::RemoveTrack { queue_item_id } => {
+                        state.remove_track(&queue_item_id).await;
+                    }
+                    AdminCommand::ReorderQueue { queue_item_ids } => {
+                        state.reorder_queue(&queue_item_ids).await;
+                    }
+                    AdminCommand::PlayTrack { track_id } => {
+                        state.play_track(&track_id).await;
+                    }
+                    AdminCommand::KickGuest { conn_id } => state.kick_guest(conn_id).await,
+                    AdminCommand::BanGuest { conn_id } => state.ban_guest(conn_id).await,
+                    AdminCommand::UnbanIp { ip } => state.unban_ip(&ip).await,
+                    AdminCommand::UnbanClient { client_id } => {
+                        state.unban_client(&client_id).await;
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    state.unregister_admin(conn_id).await;
     finish_writer(tx, writer).await;
 }
