@@ -27,7 +27,7 @@
     let lastRetryNonce = 0;
     let lastAutoScrollTrackId = "";
     let lastScrolledIndex = -2;
-    let ignoreScrollUntil = 0;
+    let lastScrolledProgressMs = 0;
 
     const trackKey = $derived(
         track ? `${track.trackId}::${track.artist}::${track.title}::${track.durationMs}` : ""
@@ -52,6 +52,7 @@
         pauseTimer = setTimeout(() => {
             autoScrollPaused = false;
             lastScrolledIndex = -2;
+            lastScrolledProgressMs = 0;
         }, 5000);
     }
 
@@ -59,6 +60,7 @@
         clearPauseTimer();
         autoScrollPaused = false;
         lastScrolledIndex = -2;
+        lastScrolledProgressMs = 0;
         scrollToActive(activeIndex, false);
     }
 
@@ -67,7 +69,6 @@
         if (!container) return;
 
         if (index < 0) {
-            ignoreScrollUntil = Date.now() + 450;
             container.scrollTo({ top: 0, behavior: instant ? "auto" : "smooth" });
             return;
         }
@@ -76,13 +77,7 @@
         if (!el) return;
 
         const targetTop = Math.max(0, el.offsetTop - container.clientHeight * 0.36);
-        ignoreScrollUntil = Date.now() + 600;
         container.scrollTo({ top: targetTop, behavior: instant ? "auto" : "smooth" });
-    }
-
-    function handleUserScroll() {
-        if (Date.now() < ignoreScrollUntil) return;
-        pauseAutoScroll();
     }
 
     $effect(() => {
@@ -107,6 +102,7 @@
         clearPauseTimer();
         autoScrollPaused = false;
         lastScrolledIndex = -2;
+        lastScrolledProgressMs = 0;
 
         if (!currentTrack) {
             result = null;
@@ -158,14 +154,22 @@
         const idx = activeIndex;
         const paused = autoScrollPaused;
         const status = result?.status;
+        const currentProgress = untrack(() => progressMs);
 
         if (status !== "synced" || paused || !scrollEl) return;
 
         const isNewTrack = currentTrackId !== lastAutoScrollTrackId;
         if (!isNewTrack && idx === lastScrolledIndex) return;
 
+        const isRealBackwardSeek =
+            !isNewTrack &&
+            idx < lastScrolledIndex &&
+            currentProgress < lastScrolledProgressMs - 1500;
+        if (!isNewTrack && idx < lastScrolledIndex && !isRealBackwardSeek) return;
+
         lastAutoScrollTrackId = currentTrackId;
         lastScrolledIndex = idx;
+        lastScrolledProgressMs = currentProgress;
 
         requestAnimationFrame(() => {
             scrollToActive(idx, isNewTrack);
@@ -213,7 +217,6 @@
             class="lyrics-scroll"
             bind:this={scrollEl}
             onwheel={pauseAutoScroll}
-            onscroll={handleUserScroll}
         >
             {#if result.status === "synced"}
                 <div class="lyrics-list synced">
@@ -276,6 +279,7 @@
     }
 
     .lyrics-scroll {
+        position: relative;
         flex: 1;
         min-height: 0;
         overflow-y: auto;
