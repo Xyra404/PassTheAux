@@ -24,6 +24,15 @@ export interface NowPlaying {
     seekRevision: number;
 }
 
+export type RepeatMode = "off" | "all" | "one";
+
+export interface PlayerState {
+    volume: number | null;
+    muted: boolean | null;
+    shuffle: boolean | null;
+    repeatMode: RepeatMode | null;
+}
+
 export interface RoomState {
     roomCode: string | null;
     joinUrl: string | null;
@@ -32,6 +41,7 @@ export interface RoomState {
     guestCount: number;
     nowPlaying: NowPlaying | null;
     queue: Track[];
+    playerState: PlayerState | null;
 }
 
 export type ConnectionStatus =
@@ -54,5 +64,15 @@ export type HostCommand =
     | { type: "remove_track"; queueItemId: string }
     | { type: "clear_queue" }
     | { type: "skip" }
+    | { type: "pause" }
+    | { type: "play" }
     | { type: "toggle_play" }
+    | { type: "previous" }
+    | { type: "seek"; positionMs: number }
+    | { type: "set_volume"; volume: number }
+    | { type: "toggle_mute" }
+    | { type: "set_shuffle"; enabled: boolean }
+    | { type: "set_repeat_mode"; mode: RepeatMode }
+    | { type: "play_now"; queueItemId: string }
+    | { type: "reorder_queue"; orderedQueueItemIds: string[] }
     | { type: "request_sync" };

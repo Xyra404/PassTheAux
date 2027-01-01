@@ -785,6 +785,7 @@
                     !incomingNowPlaying ||
                     previousNowPlaying.track.trackId !== incomingNowPlaying.track.trackId ||
                     previousNowPlaying.progressMs !== incomingNowPlaying.progressMs ||
+                    previousNowPlaying.seekRevision !== incomingNowPlaying.seekRevision ||
                     previousNowPlaying.isPlaying !== incomingNowPlaying.isPlaying;
                 const nowPlaying = incomingNowPlaying
                     ? {

@@ -25,22 +25,41 @@ function isValidTrackId(id: unknown): id is string {
 }
 
 function runPlaybackAction(label: string, action: () => unknown): void {
+    const reportFailure = (err: unknown) => {
+        const error = formatAckError(err);
+        console.warn(`[PassTheAux Bridge] ${label} failed:`, error);
+        if (!disposed) {
+            client.send({
+                type: "ack",
+                action: label,
+                ok: false,
+                error
+            });
+        }
+    };
     try {
         const result = action();
         if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-            Promise.resolve(result).catch((err) => {
-                console.warn(`[PassTheAux Bridge] ${label} failed:`, formatAckError(err));
-            });
+            Promise.resolve(result).catch(reportFailure);
         }
     } catch (err) {
-        console.warn(`[PassTheAux Bridge] ${label} failed:`, formatAckError(err));
+        reportFailure(err);
     }
+}
+
+let queueOpChain: Promise<void> = Promise.resolve();
+
+function enqueueSerial(task: () => Promise<void>): void {
+    queueOpChain = queueOpChain.then(task, task);
 }
 
 const client = new BridgeWsClient(currentConfig, {
     onOpen: () => {
         // Wait for auth_ok before sending playback state so we don't leak metadata
         // or consume the server's pre-auth message budget.
+        isAuthenticated = false;
+    },
+    onClose: () => {
         isAuthenticated = false;
     },
     onCommand: async (msg: ServerBridgeMessage) => {
@@ -52,93 +71,246 @@ const client = new BridgeWsClient(currentConfig, {
             case "auth_ok":
                 isAuthenticated = true;
                 client.send({ type: "now_playing", nowPlaying: adapter.getNowPlaying() });
+                client.send({ type: "player_state", playerState: adapter.getPlayerState() });
                 break;
 
             case "cmd_request_sync":
                 client.send({ type: "now_playing", nowPlaying: adapter.getNowPlaying() });
+                client.send({ type: "player_state", playerState: adapter.getPlayerState() });
                 break;
 
             case "cmd_queue_add":
-                if (!isValidTrackId(msg.trackId)) {
-                    client.send({
-                        type: "ack",
-                        action: "cmd_queue_add",
-                        queueItemId: msg.queueItemId,
-                        ok: false,
-                        error: "Invalid track ID."
-                    });
-                    break;
-                }
-                try {
-                    await adapter.enqueueTrack(msg.trackId);
-                    if (disposed) {
+                enqueueSerial(async () => {
+                    if (!isValidTrackId(msg.trackId)) {
+                        client.send({
+                            type: "ack",
+                            action: "cmd_queue_add",
+                            queueItemId: msg.queueItemId,
+                            ok: false,
+                            error: "Invalid track ID."
+                        });
                         return;
                     }
-                    client.send({
-                        type: "ack",
-                        action: "cmd_queue_add",
-                        queueItemId: msg.queueItemId,
-                        ok: true
-                    });
-                } catch (err) {
-                    if (disposed) {
-                        return;
+                    try {
+                        await adapter.enqueueTrack(msg.trackId);
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_queue_add",
+                                queueItemId: msg.queueItemId,
+                                ok: true
+                            });
+                        }
+                    } catch (err) {
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_queue_add",
+                                queueItemId: msg.queueItemId,
+                                ok: false,
+                                error: formatAckError(err)
+                            });
+                        }
                     }
-                    client.send({
-                        type: "ack",
-                        action: "cmd_queue_add",
-                        queueItemId: msg.queueItemId,
-                        ok: false,
-                        error: formatAckError(err)
-                    });
-                }
+                });
                 break;
 
             case "cmd_queue_remove":
-                if (!isValidTrackId(msg.trackId)) {
-                    client.send({
-                        type: "ack",
-                        action: "cmd_queue_remove",
-                        queueItemId: msg.queueItemId,
-                        ok: false,
-                        error: "Invalid track ID."
-                    });
-                    break;
-                }
-                try {
-                    const removed = adapter.removeTrack(msg.trackId);
-                    client.send({
-                        type: "ack",
-                        action: "cmd_queue_remove",
-                        queueItemId: msg.queueItemId,
-                        ok: removed,
-                        error: removed ? undefined : "Track not found in upcoming Tidal queue"
-                    });
-                } catch (err) {
-                    client.send({
-                        type: "ack",
-                        action: "cmd_queue_remove",
-                        queueItemId: msg.queueItemId,
-                        ok: false,
-                        error: formatAckError(err)
-                    });
-                }
+                enqueueSerial(async () => {
+                    if (!isValidTrackId(msg.trackId)) {
+                        client.send({
+                            type: "ack",
+                            action: "cmd_queue_remove",
+                            queueItemId: msg.queueItemId,
+                            ok: false,
+                            error: "Invalid track ID."
+                        });
+                        return;
+                    }
+                    try {
+                        const removed = await Promise.resolve(adapter.removeTrack(msg.trackId));
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_queue_remove",
+                                queueItemId: msg.queueItemId,
+                                ok: removed,
+                                error: removed ? undefined : "Track not found in upcoming Tidal queue"
+                            });
+                        }
+                    } catch (err) {
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_queue_remove",
+                                queueItemId: msg.queueItemId,
+                                ok: false,
+                                error: formatAckError(err)
+                            });
+                        }
+                    }
+                });
                 break;
 
             case "cmd_skip":
-                runPlaybackAction("skip", () => adapter.skip());
+                runPlaybackAction("cmd_skip", () => adapter.skip());
                 break;
 
             case "cmd_pause":
-                runPlaybackAction("pause", () => adapter.pause());
+                runPlaybackAction("cmd_pause", () => adapter.pause());
                 break;
 
             case "cmd_play":
-                runPlaybackAction("play", () => adapter.resume());
+                runPlaybackAction("cmd_play", () => adapter.resume());
                 break;
 
             case "cmd_toggle_play":
-                runPlaybackAction("toggle_play", () => adapter.togglePlay());
+                runPlaybackAction("cmd_toggle_play", () => adapter.togglePlay());
+                break;
+
+            case "cmd_previous":
+                runPlaybackAction("cmd_previous", () => adapter.previous());
+                break;
+
+            case "cmd_seek":
+                if (
+                    typeof msg.positionMs !== "number" ||
+                    !Number.isFinite(msg.positionMs) ||
+                    msg.positionMs < 0
+                ) {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_seek",
+                        ok: false,
+                        error: "Invalid seek position."
+                    });
+                    break;
+                }
+                runPlaybackAction("cmd_seek", () => adapter.seek(msg.positionMs));
+                break;
+
+            case "cmd_set_volume":
+                if (typeof msg.volume !== "number" || !Number.isFinite(msg.volume)) {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_set_volume",
+                        ok: false,
+                        error: "Invalid volume."
+                    });
+                    break;
+                }
+                runPlaybackAction("cmd_set_volume", () => adapter.setVolume(msg.volume));
+                break;
+
+            case "cmd_toggle_mute":
+                runPlaybackAction("cmd_toggle_mute", () => adapter.toggleMute());
+                break;
+
+            case "cmd_set_shuffle":
+                if (typeof msg.enabled !== "boolean") {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_set_shuffle",
+                        ok: false,
+                        error: "Invalid shuffle state."
+                    });
+                    break;
+                }
+                runPlaybackAction("cmd_set_shuffle", () => adapter.setShuffle(msg.enabled));
+                break;
+
+            case "cmd_set_repeat_mode":
+                if (msg.mode !== "off" && msg.mode !== "all" && msg.mode !== "one") {
+                    client.send({
+                        type: "ack",
+                        action: "cmd_set_repeat_mode",
+                        ok: false,
+                        error: "Invalid repeat mode."
+                    });
+                    break;
+                }
+                runPlaybackAction("cmd_set_repeat_mode", () => adapter.setRepeatMode(msg.mode));
+                break;
+
+            case "cmd_play_now":
+                enqueueSerial(async () => {
+                    if (!isValidTrackId(msg.trackId)) {
+                        client.send({
+                            type: "ack",
+                            action: "cmd_play_now",
+                            queueItemId: msg.queueItemId,
+                            ok: false,
+                            error: "Invalid track ID."
+                        });
+                        return;
+                    }
+                    try {
+                        const played = await Promise.resolve(adapter.playNow(msg.trackId));
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_play_now",
+                                queueItemId: msg.queueItemId,
+                                ok: played,
+                                error: played ? undefined : "Track not found in upcoming Tidal queue."
+                            });
+                        }
+                    } catch (err) {
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_play_now",
+                                queueItemId: msg.queueItemId,
+                                ok: false,
+                                error: formatAckError(err)
+                            });
+                        }
+                    }
+                });
+                break;
+
+            case "cmd_queue_reorder":
+                enqueueSerial(async () => {
+                    if (
+                        !Array.isArray(msg.orderedTrackIds) ||
+                        msg.orderedTrackIds.length < 1 ||
+                        msg.orderedTrackIds.length > 500 ||
+                        !msg.orderedTrackIds.every(isValidTrackId)
+                    ) {
+                        client.send({
+                            type: "ack",
+                            action: "cmd_queue_reorder",
+                            requestId: msg.requestId,
+                            ok: false,
+                            error: "Invalid queue order."
+                        });
+                        return;
+                    }
+                    try {
+                        const reordered = await Promise.resolve(
+                            adapter.reorderUpcoming(msg.orderedTrackIds)
+                        );
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_queue_reorder",
+                                requestId: msg.requestId,
+                                ok: reordered,
+                                error: reordered ? undefined : "No matching upcoming tracks to reorder."
+                            });
+                        }
+                    } catch (err) {
+                        if (!disposed) {
+                            client.send({
+                                type: "ack",
+                                action: "cmd_queue_reorder",
+                                requestId: msg.requestId,
+                                ok: false,
+                                error: formatAckError(err)
+                            });
+                        }
+                    }
+                });
                 break;
 
             case "error":
@@ -160,6 +332,12 @@ adapter.attach(unloads, {
             return;
         }
         client.send({ type: "playback_state", ...state });
+    },
+    onPlayerState: (playerState) => {
+        if (disposed || !isAuthenticated) {
+            return;
+        }
+        client.send({ type: "player_state", playerState });
     }
 });
 
