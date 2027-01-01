@@ -1,27 +1,78 @@
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 
+use crate::http::extract_client_ip;
 use crate::protocol::{now_ms, BridgeEvent, GuestMessage, HostCommand, ServerMessage};
-use crate::state::{AppState, WsOut};
+use crate::state::{ip_rate_key, AppState, GuestRejectReason, WsOut};
 
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_WS_WRITE_BUFFER_BYTES: usize = 512 * 1024;
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const MAX_PREAUTH_BRIDGES: usize = 8;
+const MAX_PREAUTH_BRIDGES: usize = 16;
+const MAX_PREAUTH_BRIDGES_PER_IP: usize = 3;
+const MAX_PREAUTH_MESSAGES: usize = 5;
+const MAX_BEARER_HEADER_LEN: usize = 4096;
+
+const WS_UPGRADE_RL_MAX: usize = 30;
+const WS_UPGRADE_RL_WINDOW: Duration = Duration::from_secs(60);
+
+const GUEST_MSG_RL_MAX: usize = 30;
+const GUEST_MSG_RL_WINDOW: Duration = Duration::from_secs(10);
+const GUEST_SYNC_COOLDOWN: Duration = Duration::from_secs(1);
 
 static PREAUTH_BRIDGE_SLOTS: Semaphore = Semaphore::const_new(MAX_PREAUTH_BRIDGES);
+static PREAUTH_BRIDGES_BY_IP: LazyLock<Mutex<HashMap<IpAddr, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct PreauthIpGuard {
+    ip_key: IpAddr,
+}
+
+impl PreauthIpGuard {
+    fn try_acquire(ip: IpAddr) -> Option<Self> {
+        let ip_key = ip_rate_key(ip);
+        let mut map = PREAUTH_BRIDGES_BY_IP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(ip_key).or_insert(0);
+        if *count >= MAX_PREAUTH_BRIDGES_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(Self { ip_key })
+    }
+}
+
+impl Drop for PreauthIpGuard {
+    fn drop(&mut self) {
+        let mut map = PREAUTH_BRIDGES_BY_IP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.ip_key) {
+            if *count <= 1 {
+                map.remove(&self.ip_key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct WsParams {
@@ -30,39 +81,95 @@ pub struct WsParams {
 }
 
 fn tokens_match(provided: &str, expected: &str) -> bool {
-    provided.as_bytes().ct_eq(expected.as_bytes()).into()
+    let provided_hash = Sha256::digest(provided.as_bytes());
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    provided_hash
+        .as_slice()
+        .ct_eq(expected_hash.as_slice())
+        .into()
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("Bearer ") {
-        Some(rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix("bearer ") {
-        Some(rest.trim())
-    } else {
-        None
+    let mut iter = headers.get_all(header::AUTHORIZATION).iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
     }
+    let raw = first.to_str().ok()?;
+    if raw.len() > MAX_BEARER_HEADER_LEN {
+        return None;
+    }
+    let (scheme, rest) = raw.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(token)
+}
+
+fn check_origin(headers: &HeaderMap, state: &AppState) -> bool {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        // Native clients (Tauri host, CLI) omit Origin; browsers always send it.
+        return true;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = first.to_str() else {
+        return false;
+    };
+    state.config.is_origin_allowed(origin)
+}
+
+fn rate_limited_response(secs: u64, message: &str) -> Response {
+    let mut res = (StatusCode::TOO_MANY_REQUESTS, message.to_string()).into_response();
+    if let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    res
 }
 
 pub async fn ws_handler(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
     Query(params): Query<WsParams>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let ws = ws.max_message_size(MAX_WS_MESSAGE_BYTES);
+    let client_ip = extract_client_ip(&headers, peer, state.config.trust_proxy);
+    if let Err(wait) = state
+        .ws_upgrade_rl
+        .check(client_ip, WS_UPGRADE_RL_MAX, WS_UPGRADE_RL_WINDOW)
+    {
+        return rate_limited_response(wait, &format!("Too many requests. Try again in {wait}s."));
+    }
+
+    let ws = ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .max_write_buffer_size(MAX_WS_WRITE_BUFFER_BYTES);
 
     match params.role.as_str() {
         "host" => {
+            if !check_origin(&headers, &state) {
+                warn!(ip = %client_ip, "rejected host ws upgrade with disallowed Origin");
+                return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+            }
             let authorized = extract_bearer(&headers)
                 .is_some_and(|tok| tokens_match(tok, &state.config.host_token));
             if !authorized {
+                warn!(ip = %client_ip, "rejected unauthorized host ws upgrade");
                 return (StatusCode::UNAUTHORIZED, "Invalid host token").into_response();
             }
             ws.on_upgrade(move |socket| handle_host(socket, state))
         }
         "bridge" => {
+            // Origin is not checked on bridge upgrades: the plugin runs inside Tidal's Electron
+            // renderer and authenticates explicitly via an in-frame BRIDGE_TOKEN message.
             let Ok(permit) = PREAUTH_BRIDGE_SLOTS.try_acquire() else {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
@@ -70,9 +177,20 @@ pub async fn ws_handler(
                 )
                     .into_response();
             };
-            ws.on_upgrade(move |socket| handle_bridge(socket, state, permit))
+            let Some(ip_guard) = PreauthIpGuard::try_acquire(client_ip) else {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many pending bridge connections from your network",
+                )
+                    .into_response();
+            };
+            ws.on_upgrade(move |socket| handle_bridge(socket, state, client_ip, permit, ip_guard))
         }
         "guest" => {
+            if !check_origin(&headers, &state) {
+                warn!(ip = %client_ip, "rejected guest ws upgrade with disallowed Origin");
+                return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+            }
             let Some(room) = params.room.map(|r| r.trim().to_uppercase()) else {
                 return (StatusCode::BAD_REQUEST, "Missing room query parameter").into_response();
             };
@@ -85,7 +203,7 @@ pub async fn ws_handler(
             if !state.room_matches(&room).await {
                 return (StatusCode::NOT_FOUND, "Invalid or expired room code").into_response();
             }
-            ws.on_upgrade(move |socket| handle_guest(socket, state, room))
+            ws.on_upgrade(move |socket| handle_guest(socket, state, room, client_ip))
         }
         _ => (StatusCode::BAD_REQUEST, "Unknown role").into_response(),
     }
@@ -224,26 +342,31 @@ async fn handle_host(socket: WebSocket, state: Arc<AppState>) {
 async fn handle_bridge(
     socket: WebSocket,
     state: Arc<AppState>,
+    client_ip: IpAddr,
     auth_permit: SemaphorePermit<'static>,
+    ip_guard: PreauthIpGuard,
 ) {
     let conn_id = state.next_id();
     let (ws_tx, mut ws_rx) = socket.split();
     let (tx, writer) = spawn_writer(ws_tx);
 
-    // Phase 1: Require auth frame within deadline (ignore early telemetry frames).
+    // Phase 1: Require auth frame within deadline (ignore a few early telemetry frames).
     let mut auth_permit = Some(auth_permit);
-    let deadline = tokio::time::Instant::now() + BRIDGE_AUTH_TIMEOUT;
+    let mut ip_guard = Some(ip_guard);
+    let deadline = Instant::now() + BRIDGE_AUTH_TIMEOUT;
+    let mut preauth_frames: usize = 0;
     let mut authenticated = false;
 
     loop {
         let msg = match tokio::time::timeout_at(deadline, ws_rx.next()).await {
             Ok(Some(Ok(msg))) => msg,
             Ok(Some(Err(e))) => {
-                debug!(conn_id, error = %e, "bridge pre-auth ws receive error");
+                debug!(conn_id, ip = %client_ip, error = %e, "bridge pre-auth ws receive error");
                 break;
             }
             Ok(None) => break,
             Err(_) => {
+                warn!(conn_id, ip = %client_ip, "bridge auth timed out");
                 let _ = tx.send(WsOut::Close("Bridge auth timed out.".to_string()));
                 break;
             }
@@ -256,21 +379,36 @@ async fn handle_bridge(
                         state.register_bridge(conn_id, tx.clone()).await;
                         authenticated = true;
                         drop(auth_permit.take());
+                        drop(ip_guard.take());
                         break;
                     }
-                    warn!(conn_id, "bridge presented invalid token");
+                    warn!(conn_id, ip = %client_ip, "bridge presented invalid token");
                     let _ = tx.send(WsOut::Close("Invalid bridge token.".to_string()));
                     break;
                 }
                 Ok(BridgeEvent::Ping) => {
+                    preauth_frames += 1;
+                    if preauth_frames > MAX_PREAUTH_MESSAGES {
+                        let _ = tx.send(WsOut::Close("Bridge auth required.".to_string()));
+                        break;
+                    }
                     let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
                 }
                 Ok(_) => {
-                    // Client may emit now_playing right after auth before auth_ok arrives.
+                    preauth_frames += 1;
+                    if preauth_frames > MAX_PREAUTH_MESSAGES {
+                        let _ = tx.send(WsOut::Close("Bridge auth required.".to_string()));
+                        break;
+                    }
                     debug!(conn_id, "ignoring pre-auth bridge message");
                 }
                 Err(e) => {
-                    warn!(conn_id, error = %e, "invalid pre-auth bridge JSON");
+                    preauth_frames += 1;
+                    warn!(conn_id, ip = %client_ip, error = %e, "invalid pre-auth bridge JSON");
+                    if preauth_frames > MAX_PREAUTH_MESSAGES {
+                        let _ = tx.send(WsOut::Close("Invalid pre-auth messages.".to_string()));
+                        break;
+                    }
                 }
             },
             Message::Close(_) => break,
@@ -349,16 +487,32 @@ async fn handle_bridge(
     finish_writer(tx, writer).await;
 }
 
-async fn handle_guest(socket: WebSocket, state: Arc<AppState>, room_code: String) {
+async fn handle_guest(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    room_code: String,
+    client_ip: IpAddr,
+) {
     let conn_id = state.next_id();
     let (ws_tx, mut ws_rx) = socket.split();
     let (tx, writer) = spawn_writer(ws_tx);
 
-    if !state.register_guest(conn_id, &room_code, tx.clone()).await {
-        let _ = tx.send(WsOut::Close("Invalid or expired room code.".to_string()));
+    if let Err(reason) = state
+        .register_guest_with_ip(conn_id, &room_code, Some(client_ip), tx.clone())
+        .await
+    {
+        let close_msg = match reason {
+            GuestRejectReason::InvalidRoom => "Invalid or expired room code.",
+            GuestRejectReason::ServerFull => "Server guest limit reached. Try again later.",
+            GuestRejectReason::TooManyFromIp => "Too many connections from your network.",
+        };
+        let _ = tx.send(WsOut::Close(close_msg.to_string()));
         finish_writer(tx, writer).await;
         return;
     }
+
+    let mut msg_times: VecDeque<Instant> = VecDeque::new();
+    let mut last_sync_at: Option<Instant> = None;
 
     loop {
         let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
@@ -375,27 +529,49 @@ async fn handle_guest(socket: WebSocket, state: Arc<AppState>, room_code: String
         };
 
         match msg {
-            Message::Text(text) => match serde_json::from_str::<GuestMessage>(text.as_str()) {
-                Ok(GuestMessage::Join { name, client_id }) => {
-                    state.update_guest_meta(conn_id, name, client_id).await;
+            Message::Text(text) => {
+                let now = Instant::now();
+                while msg_times
+                    .front()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) >= GUEST_MSG_RL_WINDOW)
+                {
+                    msg_times.pop_front();
                 }
-                Ok(GuestMessage::Ping) => {
-                    let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
+                if msg_times.len() >= GUEST_MSG_RL_MAX {
+                    warn!(conn_id, ip = %client_ip, "guest ws rate limit exceeded");
+                    let _ = tx.send(WsOut::Close("Rate limit exceeded.".to_string()));
+                    break;
                 }
-                Ok(GuestMessage::RequestSync) => {
-                    if let Some(snap) = state.room_state_if_matches(&room_code).await {
-                        let _ = tx.send(WsOut::Text(
-                            ServerMessage::StateSync { state: snap }.to_json(),
-                        ));
-                    } else {
-                        let _ = tx.send(WsOut::Close("Room is no longer active.".to_string()));
-                        break;
+                msg_times.push_back(now);
+
+                match serde_json::from_str::<GuestMessage>(text.as_str()) {
+                    Ok(GuestMessage::Join { name, client_id }) => {
+                        state.update_guest_meta(conn_id, name, client_id).await;
+                    }
+                    Ok(GuestMessage::Ping) => {
+                        let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
+                    }
+                    Ok(GuestMessage::RequestSync) => {
+                        if last_sync_at
+                            .is_some_and(|ts| now.saturating_duration_since(ts) < GUEST_SYNC_COOLDOWN)
+                        {
+                            continue;
+                        }
+                        last_sync_at = Some(now);
+                        if let Some(snap) = state.room_state_if_matches(&room_code).await {
+                            let _ = tx.send(WsOut::Text(
+                                ServerMessage::StateSync { state: snap }.to_json(),
+                            ));
+                        } else {
+                            let _ = tx.send(WsOut::Close("Room is no longer active.".to_string()));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(conn_id, error = %e, "ignoring invalid guest message");
                     }
                 }
-                Err(e) => {
-                    debug!(conn_id, error = %e, "ignoring invalid guest message");
-                }
-            },
+            }
             Message::Close(_) => break,
             _ => {}
         }

@@ -5,7 +5,16 @@
     "windows": ["main"],
     "permissions": [
         "core:default",
-        "opener:default",
+        {
+            "identifier": "opener:allow-open-url",
+            "allow": [
+                { "url": "https://*" },
+                { "url": "http://localhost:*" },
+                { "url": "http://localhost/*" },
+                { "url": "http://127.0.0.1:*" },
+                { "url": "http://127.0.0.1/*" }
+            ]
+        },
         "updater:default",
         "process:allow-restart",
         "core:window:allow-set-fullscreen",

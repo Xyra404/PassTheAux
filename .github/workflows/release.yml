@@ -37,13 +37,13 @@ jobs:
                   ref: ${{ github.event.pull_request.merge_commit_sha }}
                   fetch-depth: 0
                   fetch-tags: true
+                  persist-credentials: false
 
             - name: Calculate next patch version
               id: version
               shell: bash
               run: |
                   set -euo pipefail
-                  git fetch --tags --force
 
                   LATEST_TAG="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
                   if [ -z "$LATEST_TAG" ]; then
@@ -70,6 +70,7 @@ jobs:
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
                   ref: ${{ github.event.pull_request.merge_commit_sha }}
+                  persist-credentials: false
 
             - name: Setup Node.js
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -82,9 +83,10 @@ jobs:
               run: |
                   set -euo pipefail
                   if [ -f package-lock.json ]; then
-                      npm ci
+                      npm ci --no-audit --no-fund
                   else
-                      npm install
+                      echo "::warning::${PLUGIN_DIR}/package-lock.json is missing; commit it so releases use npm ci."
+                      npm install --no-audit --no-fund
                   fi
 
             - name: Stamp plugin version
@@ -209,6 +211,7 @@ jobs:
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
                   ref: ${{ github.event.pull_request.merge_commit_sha }}
+                  persist-credentials: false
 
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -251,11 +254,33 @@ jobs:
                   ' "$CARGO_PATH" > "${CARGO_PATH}.tmp"
                   mv "${CARGO_PATH}.tmp" "$CARGO_PATH"
 
+            - name: Sync server Cargo.lock version
+              env:
+                  RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  LOCK_PATH="${SERVER_DIR}/Cargo.lock"
+                  awk -v ver="$RELEASE_VERSION" '
+                      { sub(/\r$/, "") }
+                      /^\[\[package\]\][[:space:]]*$/ { in_pkg = 1; target = 0; print; next }
+                      in_pkg && /^name = "passtheaux-server"$/ { target = 1; print; next }
+                      in_pkg && target && /^version[[:space:]]*=/ && !done {
+                          print "version = \"" ver "\""
+                          done = 1
+                          target = 0
+                          next
+                      }
+                      { print }
+                      END { if (!done) exit 1 }
+                  ' "$LOCK_PATH" > "${LOCK_PATH}.tmp"
+                  mv "${LOCK_PATH}.tmp" "$LOCK_PATH"
+
             - name: Build server binary
               shell: bash
               run: |
                   set -euo pipefail
-                  cargo build --release --manifest-path "${SERVER_DIR}/Cargo.toml"
+                  cargo build --release --locked --manifest-path "${SERVER_DIR}/Cargo.toml"
 
             - name: Package server assets
               env:
@@ -327,6 +352,7 @@ jobs:
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
                   ref: ${{ github.event.pull_request.merge_commit_sha }}
+                  persist-credentials: false
 
             - name: Stamp server Cargo.toml version
               env:
@@ -378,21 +404,23 @@ jobs:
                   echo "name=ghcr.io/${GITHUB_REPOSITORY,,}-server" >> "$GITHUB_OUTPUT"
 
             - name: Log in to GHCR
-              uses: docker/login-action@v3
+              uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
               with:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Setup Docker Buildx
-              uses: docker/setup-buildx-action@v3
+              uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
             - name: Build and push image
-              uses: docker/build-push-action@v6
+              uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
               with:
                   context: ${{ env.SERVER_DIR }}
                   file: ${{ env.SERVER_DIR }}/Dockerfile
                   push: true
+                  provenance: true
+                  sbom: true
                   tags: |
                       ${{ steps.image.outputs.name }}:latest
                       ${{ steps.image.outputs.name }}:${{ needs.prepare.outputs.tag }}
@@ -416,6 +444,7 @@ jobs:
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
               with:
                   ref: ${{ github.event.pull_request.merge_commit_sha }}
+                  persist-credentials: false
 
             - name: Install Linux Tauri dependencies
               if: runner.os == 'Linux'
@@ -467,9 +496,10 @@ jobs:
               run: |
                   set -euo pipefail
                   if [ -f package-lock.json ]; then
-                      npm ci
+                      npm ci --no-audit --no-fund
                   else
-                      npm install
+                      echo "::warning::${TAURI_DIR}/package-lock.json is missing; commit it so releases use npm ci."
+                      npm install --no-audit --no-fund
                   fi
 
             - name: Stamp Tauri app version

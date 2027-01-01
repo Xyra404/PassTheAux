@@ -27,6 +27,14 @@ const SEEK_DRIFT_THRESHOLD_MS = 1200;
 const WATCHER_INTERVAL_MS = 1000;
 const SEEK_SETTLE_DELAY_MS = 40;
 
+const TRACK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const MAX_METADATA_CHARS = 120;
+const MAX_ARTISTS_JOIN = 10;
+const MAX_COVER_URL_LEN = 512;
+const MAX_DURATION_MS = 6 * 60 * 60 * 1000;
+const MAX_REORDER_ITEMS = 500;
+
 type DynamicRecord = Record<string, unknown>;
 type AnyFn = (...args: unknown[]) => unknown;
 
@@ -41,24 +49,78 @@ function getFn(obj: unknown, key: string): AnyFn | undefined {
     return typeof val === "function" ? (val as AnyFn).bind(obj) : undefined;
 }
 
-function parseTrackId(raw: string): number | string {
+function sanitizeText(raw: unknown, maxChars = MAX_METADATA_CHARS): string {
+    if (typeof raw !== "string") {
+        return "";
+    }
+    return raw.replace(CONTROL_CHARS_RE, "").trim().slice(0, maxChars).trim();
+}
+
+function sanitizeCoverUrl(raw: unknown): string | null {
+    if (typeof raw !== "string") {
+        return null;
+    }
     const trimmed = raw.trim();
-    return /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+    if (!trimmed || trimmed.length > MAX_COVER_URL_LEN) {
+        return null;
+    }
+    try {
+        const parsed = new URL(trimmed);
+        if (
+            parsed.protocol !== "https:" ||
+            parsed.username ||
+            parsed.password ||
+            parsed.port
+        ) {
+            return null;
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (host === "resources.tidal.com" || host.endsWith(".tidal.com")) {
+            return parsed.toString();
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+function parseTrackId(raw: string): number | string | null {
+    if (typeof raw !== "string") {
+        return null;
+    }
+    const trimmed = raw.trim();
+    if (!TRACK_ID_RE.test(trimmed)) {
+        return null;
+    }
+    if (/^\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        return Number.isSafeInteger(num) ? num : trimmed;
+    }
+    return trimmed;
 }
 
 function extractElementTrackId(el: unknown): string | null {
     const rec = asRecord(el);
     const id = rec.mediaItemId ?? asRecord(rec.mediaItem).id ?? rec.id;
-    return id !== undefined && id !== null ? String(id) : null;
+    if (typeof id !== "string" && typeof id !== "number") {
+        return null;
+    }
+    const clean = String(id).trim();
+    return TRACK_ID_RE.test(clean) ? clean : null;
+}
+
+function clampDurationMs(rawSeconds: unknown): number {
+    if (typeof rawSeconds !== "number" || !Number.isFinite(rawSeconds) || rawSeconds <= 0) {
+        return 0;
+    }
+    return Math.min(MAX_DURATION_MS, Math.round(rawSeconds * 1000));
 }
 
 function readDurationMs(item: unknown, tidalItem: DynamicRecord): number {
     const rec = asRecord(item);
     const playbackContext = asRecord(asRecord(PlayState).playbackContext);
     const rawDuration = tidalItem.duration ?? rec.duration ?? playbackContext.actualDuration;
-    return typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
-        ? Math.round(rawDuration * 1000)
-        : 0;
+    return clampDurationMs(rawDuration);
 }
 
 function getReduxState(): DynamicRecord {
@@ -100,7 +162,13 @@ function toRuntimeRepeatMode(mode: RepeatMode): unknown {
 async function resolveTrack(item: unknown): Promise<Track | null> {
     const rec = asRecord(item);
     const id = rec.id;
-    if (id === undefined || id === null) return null;
+    if (typeof id !== "string" && typeof id !== "number") {
+        return null;
+    }
+    const trackId = String(id).trim();
+    if (!TRACK_ID_RE.test(trackId)) {
+        return null;
+    }
 
     // Hydrate partial MediaItem objects (common for custom-queued tracks)
     const fetchFn = getFn(item, "fetchTidalMediaItem");
@@ -134,27 +202,21 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
         }
     }
 
-    const rawTitle =
-        typeof tidalItem.title === "string" && tidalItem.title.trim().length > 0
-            ? tidalItem.title.trim()
-            : null;
-    const rawVersion =
-        typeof tidalItem.version === "string" && tidalItem.version.trim().length > 0
-            ? tidalItem.version.trim()
-            : null;
+    const rawTitle = sanitizeText(tidalItem.title);
+    const rawVersion = sanitizeText(tidalItem.version);
 
     let title = rawTitle
         ? rawVersion && !rawTitle.toLowerCase().includes(rawVersion.toLowerCase())
-            ? `${rawTitle} (${rawVersion})`
+            ? sanitizeText(`${rawTitle} (${rawVersion})`)
             : rawTitle
         : "Unknown Title";
 
     const titleFn = getFn(resolvedItem, "title");
     if (titleFn) {
         try {
-            const resolved = await titleFn();
-            if (typeof resolved === "string" && resolved.trim().length > 0) {
-                title = resolved.trim();
+            const resolved = sanitizeText(await titleFn());
+            if (resolved.length > 0) {
+                title = resolved;
             }
         } catch {
             // Keep tidalItem.title fallback
@@ -167,12 +229,13 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
         try {
             const artistPromises = (await artistsFn()) as unknown[];
             if (Array.isArray(artistPromises)) {
-                const resolved = await Promise.all(artistPromises);
-                const names = resolved
-                    .map((a) => asRecord(a).name)
-                    .filter((name): name is string => typeof name === "string" && name.length > 0);
+                const settled = await Promise.allSettled(artistPromises.slice(0, MAX_ARTISTS_JOIN));
+                const names = settled
+                    .filter((res): res is PromiseFulfilledResult<unknown> => res.status === "fulfilled")
+                    .map((res) => sanitizeText(asRecord(res.value).name))
+                    .filter((name) => name.length > 0);
                 if (names.length > 0) {
-                    artist = names.join(", ");
+                    artist = sanitizeText(names.join(", ")) || "Unknown Artist";
                 }
             }
         } catch {
@@ -181,16 +244,13 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
     }
 
     const albumObj = asRecord(tidalItem.album);
-    const album = typeof albumObj.title === "string" ? albumObj.title : null;
+    const album = sanitizeText(albumObj.title) || null;
 
     let coverUrl: string | null = null;
     const coverFn = getFn(resolvedItem, "coverUrl");
     if (coverFn) {
         try {
-            const url = await coverFn({ res: "640" });
-            if (typeof url === "string" && url.length > 0) {
-                coverUrl = url;
-            }
+            coverUrl = sanitizeCoverUrl(await coverFn({ res: "640" }));
         } catch {
             // Fall through to ContentBase fallback
         }
@@ -199,14 +259,11 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
     if (!coverUrl) {
         const getAlbumCoverUrl = getFn(ContentBase, "getAlbumCoverUrl");
         if (getAlbumCoverUrl && tidalItem.album) {
-            const url = getAlbumCoverUrl(tidalItem.album, { res: "640", type: "image" });
-            if (typeof url === "string" && url.length > 0) {
-                coverUrl = url;
-            }
+            coverUrl = sanitizeCoverUrl(getAlbumCoverUrl(tidalItem.album, { res: "640", type: "image" }));
         } else if (typeof albumObj.cover === "string" && albumObj.cover.length > 0) {
             const formatCoverUrl = getFn(ContentBase, "formatCoverUrl");
             if (formatCoverUrl) {
-                coverUrl = String(formatCoverUrl(albumObj.cover, { res: "640", type: "image" }));
+                coverUrl = sanitizeCoverUrl(formatCoverUrl(albumObj.cover, { res: "640", type: "image" }));
             }
         }
     }
@@ -214,7 +271,7 @@ async function resolveTrack(item: unknown): Promise<Track | null> {
     const durationMs = readDurationMs(resolvedItem, tidalItem);
 
     return {
-        trackId: String(id),
+        trackId,
         title,
         artist,
         album,
@@ -262,6 +319,9 @@ export class TidalAdapter {
                         ? { track, progressMs: 0, isPlaying: this.isPlaying, updatedAtMs: now }
                         : null
                 );
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : "unknown error";
+                console.warn("[PassTheAux Bridge] Track transition error:", sanitizeText(msg, 200));
             } finally {
                 if (seq === this.transitionSeq) {
                     this.isTransitioning = false;
@@ -278,11 +338,11 @@ export class TidalAdapter {
             // Backfill duration if Tidal hadn't populated actualDuration during transition
             if (this.currentTrack && this.currentTrack.durationMs === 0) {
                 const playbackContext = asRecord(asRecord(PlayState).playbackContext);
-                const actualDuration = playbackContext.actualDuration;
-                if (typeof actualDuration === "number" && Number.isFinite(actualDuration) && actualDuration > 0) {
+                const durationMs = clampDurationMs(playbackContext.actualDuration);
+                if (durationMs > 0) {
                     this.currentTrack = {
                         ...this.currentTrack,
-                        durationMs: Math.round(actualDuration * 1000)
+                        durationMs
                     };
                     this.callbacks?.onNowPlaying(this.getNowPlaying());
                 }
@@ -298,6 +358,7 @@ export class TidalAdapter {
             let pendingSeekTimer: ReturnType<typeof setTimeout> | null = null;
             try {
                 intercept("playbackControls/SEEK", unloads, (payload: unknown): void => {
+                    if (this.disposed) return;
                     if (pendingSeekTimer !== null) clearTimeout(pendingSeekTimer);
                     pendingSeekTimer = setTimeout(() => {
                         pendingSeekTimer = null;
@@ -310,7 +371,7 @@ export class TidalAdapter {
                                 : (payloadRec.time ?? payloadRec.currentTime ?? payloadRec.position);
                         const targetMs =
                             typeof rawSec === "number" && Number.isFinite(rawSec)
-                                ? Math.max(0, Math.round(rawSec * 1000))
+                                ? this.clampProgressMs(Math.round(rawSec * 1000))
                                 : undefined;
 
                         const actualMs = this.readProgressMs();
@@ -398,11 +459,19 @@ export class TidalAdapter {
         return { volume, muted, shuffle, repeatMode };
     }
 
+    private clampProgressMs(rawMs: number): number {
+        const maxMs =
+            this.currentTrack && this.currentTrack.durationMs > 0
+                ? this.currentTrack.durationMs
+                : MAX_DURATION_MS;
+        return Math.max(0, Math.min(maxMs, Math.round(rawMs)));
+    }
+
     private emitPlaybackState(overrideProgressMs?: number): void {
         if (this.disposed || !this.callbacks) return;
         const now = Date.now();
         const rawProgress = overrideProgressMs ?? this.readProgressMs();
-        const progressMs = Math.max(0, Math.round(rawProgress));
+        const progressMs = this.clampProgressMs(rawProgress);
         this.progressMs = progressMs;
         this.lastEmitProgressMs = progressMs;
         this.lastEmitAtMs = now;
@@ -431,7 +500,7 @@ export class TidalAdapter {
                 : playStateRec.playTime;
 
         if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
-            this.progressMs = Math.max(0, Math.round(rawTime * 1000));
+            this.progressMs = this.clampProgressMs(rawTime * 1000);
         }
         return this.progressMs;
     }
@@ -453,6 +522,9 @@ export class TidalAdapter {
 
     public async enqueueTrack(trackId: string): Promise<void> {
         const parsedId = parseTrackId(trackId);
+        if (parsedId === null) {
+            throw new Error("Invalid track ID.");
+        }
 
         const playLast = getFn(PlayState, "playLast") ?? getFn(PlayState, "addToQueue");
         if (playLast) {
@@ -530,14 +602,9 @@ export class TidalAdapter {
     }
 
     public seek(positionMs: number): void {
-        if (!Number.isFinite(positionMs)) return;
+        if (typeof positionMs !== "number" || !Number.isFinite(positionMs)) return;
 
-        const maxMs = this.currentTrack?.durationMs ?? 0;
-        const clampedMs =
-            maxMs > 0
-                ? Math.max(0, Math.min(maxMs, Math.round(positionMs)))
-                : Math.max(0, Math.round(positionMs));
-
+        const clampedMs = this.clampProgressMs(positionMs);
         const seekFn = getFn(PlayState, "seek");
         if (seekFn) {
             seekFn(clampedMs / 1000);
@@ -549,7 +616,7 @@ export class TidalAdapter {
     }
 
     public setVolume(volume: number): void {
-        if (!Number.isFinite(volume)) return;
+        if (typeof volume !== "number" || !Number.isFinite(volume)) return;
         const clamped = Math.max(0, Math.min(100, Math.round(volume)));
         const runtimeValue = VOLUME_IS_NORMALIZED ? clamped / 100 : clamped;
 
@@ -601,7 +668,7 @@ export class TidalAdapter {
     public setShuffle(enabled: boolean): void {
         const setShuffleFn = getFn(PlayState, "setShuffle");
         if (setShuffleFn) {
-            if (enabled) {
+            if (Boolean(enabled)) {
                 setShuffleFn(true, true);
             } else {
                 setShuffleFn(false);
@@ -614,6 +681,9 @@ export class TidalAdapter {
     }
 
     public setRepeatMode(mode: RepeatMode): void {
+        if (mode !== "off" && mode !== "all" && mode !== "one") {
+            return;
+        }
         const runtimeMode = toRuntimeRepeatMode(mode);
         const setRepeatFn = getFn(PlayState, "setRepeatMode");
         if (setRepeatFn) {
@@ -673,6 +743,10 @@ export class TidalAdapter {
 
     public playNow(trackId: string): boolean {
         const targetId = String(trackId).trim();
+        if (!TRACK_ID_RE.test(targetId)) {
+            throw new Error("Invalid track ID.");
+        }
+
         const { elements, currentIndex } = this.readPlayQueue();
         if (!elements) {
             throw new Error("playQueue.elements not available in this runtime.");
@@ -707,6 +781,10 @@ export class TidalAdapter {
 
     public removeTrack(trackId: string): boolean {
         const targetId = String(trackId).trim();
+        if (!TRACK_ID_RE.test(targetId)) {
+            throw new Error("Invalid track ID.");
+        }
+
         const { elements, currentIndex } = this.readPlayQueue();
         const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
 
@@ -734,6 +812,10 @@ export class TidalAdapter {
     }
 
     public reorderUpcoming(orderedTrackIds: string[]): boolean {
+        if (!Array.isArray(orderedTrackIds)) {
+            return false;
+        }
+
         const { elements, currentIndex } = this.readPlayQueue();
         const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
 
@@ -741,7 +823,15 @@ export class TidalAdapter {
             throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
         }
 
-        const wantedIds = orderedTrackIds.map((id) => String(id).trim());
+        const wantedIds = orderedTrackIds
+            .slice(0, MAX_REORDER_ITEMS)
+            .filter((id): id is string => typeof id === "string")
+            .map((id) => id.trim())
+            .filter((id) => TRACK_ID_RE.test(id));
+        if (wantedIds.length === 0) {
+            return false;
+        }
+
         const remainingCounts = new Map<string, number>();
         for (const id of wantedIds) {
             remainingCounts.set(id, (remainingCounts.get(id) ?? 0) + 1);

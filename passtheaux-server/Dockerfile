@@ -8,13 +8,22 @@ RUN cargo build --release --locked && rm -rf src
 
 COPY src ./src
 COPY static ./static
-RUN touch src/main.rs && cargo build --release --locked
+RUN touch src/main.rs \
+    && cargo build --release --locked \
+    && strip /app/target/release/passtheaux-server
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY --from=builder /app/target/release/passtheaux-server /usr/local/bin/passtheaux-server
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --system --gid 10001 passtheaux; \
+    useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin passtheaux
 
+WORKDIR /app
+COPY --from=builder --chmod=0555 /app/target/release/passtheaux-server /usr/local/bin/passtheaux-server
+
+USER 10001:10001
 ENV BIND_ADDR=0.0.0.0:8787
 EXPOSE 8787
 CMD ["passtheaux-server"]
