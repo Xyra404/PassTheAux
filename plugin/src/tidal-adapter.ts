@@ -1097,7 +1097,7 @@ export class TidalAdapter {
             matchedById.set(id, bucket);
         }
 
-        if (matchedSlots.length === 0) {
+        if (matchedSlots.length !== wantedIds.length) {
             return false;
         }
 
