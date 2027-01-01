@@ -21,6 +21,7 @@ export interface NowPlaying {
     progressMs: number;
     isPlaying: boolean;
     updatedAtMs: number;
+    seekRevision: number;
 }
 
 export interface RoomState {

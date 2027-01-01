@@ -650,8 +650,18 @@ impl AppState {
         Self::broadcast_locked(&mut store);
     }
 
-    pub async fn update_now_playing(&self, np: Option<NowPlaying>) {
+    pub async fn update_now_playing(&self, mut np: Option<NowPlaying>) {
         let mut store = self.store.write().await;
+        let previous_seek_revision = np.as_ref().and_then(|current| {
+            store
+                .now_playing
+                .as_ref()
+                .filter(|previous| previous.track.track_id == current.track.track_id)
+                .map(|previous| previous.seek_revision)
+        });
+        if let (Some(current), Some(seek_revision)) = (np.as_mut(), previous_seek_revision) {
+            current.seek_revision = seek_revision;
+        }
         if let Some(ref current) = np {
             let changed_track = store
                 .now_playing
@@ -675,12 +685,21 @@ impl AppState {
         Self::broadcast_locked(&mut store);
     }
 
-    pub async fn update_playback_state(&self, is_playing: bool, progress_ms: u64, updated_at_ms: u64) {
+    pub async fn update_playback_state(
+        &self,
+        is_playing: bool,
+        progress_ms: u64,
+        updated_at_ms: u64,
+        is_seek: bool,
+    ) {
         let mut store = self.store.write().await;
         if let Some(ref mut np) = store.now_playing {
             np.is_playing = is_playing;
             np.progress_ms = progress_ms;
             np.updated_at_ms = updated_at_ms;
+            if is_seek {
+                np.seek_revision = np.seek_revision.saturating_add(1);
+            }
             Self::broadcast_locked(&mut store);
         }
     }

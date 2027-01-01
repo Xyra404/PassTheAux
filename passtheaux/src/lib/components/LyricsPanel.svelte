@@ -9,10 +9,12 @@
 
     let {
         track = null,
-        progressMs = 0
+        progressMs = 0,
+        seekRevision = 0
     }: {
         track: Track | null;
         progressMs: number;
+        seekRevision: number;
     } = $props();
 
     let result = $state<LyricsResult | null>(null);
@@ -28,6 +30,7 @@
     let lastRetryNonce = 0;
     let lastAutoScrollTrackId = "";
     let lastProgressTrackId = "";
+    let lastSeekRevision = 0;
     let lastScrolledIndex = -2;
     let lastProgressMs = 0;
     let highWaterProgressMs = 0;
@@ -37,29 +40,33 @@
     $effect(() => {
         const currentTrackId = track?.trackId ?? "";
         const currentProgress = progressMs;
+        const currentSeekRevision = seekRevision;
         const lines = result?.status === "synced" ? result.lines : null;
         const nextIndex = lines ? findActiveLyricIndex(lines, currentProgress) : -1;
 
         if (currentTrackId !== lastProgressTrackId) {
             lastProgressTrackId = currentTrackId;
+            lastSeekRevision = currentSeekRevision;
             lastProgressMs = currentProgress;
             highWaterProgressMs = currentProgress;
             lastScrolledIndex = -2;
-            activeIndex = nextIndex;
+            activeIndex = -1;
             return;
         }
 
+        const isSeek = currentSeekRevision !== lastSeekRevision;
+        lastSeekRevision = currentSeekRevision;
         const previousIndex = untrack(() => activeIndex);
         const isTinyBackwardCorrection =
             currentProgress < lastProgressMs &&
             currentProgress > highWaterProgressMs - 1500;
         const isRealBackwardSeek = currentProgress < highWaterProgressMs - 1500;
-        if (!(nextIndex < previousIndex && isTinyBackwardCorrection)) {
+        if (isSeek || !(nextIndex < previousIndex && isTinyBackwardCorrection)) {
             activeIndex = nextIndex;
         }
 
         lastProgressMs = currentProgress;
-        highWaterProgressMs = isRealBackwardSeek
+        highWaterProgressMs = isSeek || isRealBackwardSeek
             ? currentProgress
             : Math.max(highWaterProgressMs, currentProgress);
     });
@@ -92,17 +99,17 @@
         scrollToActive(activeIndex, false);
     }
 
-    function scrollToActive(index: number, instant: boolean) {
+    function scrollToActive(index: number, instant: boolean): boolean {
         const container = scrollEl;
-        if (!container) return;
+        if (!container) return false;
 
         if (index < 0) {
             container.scrollTo({ top: 0, behavior: instant ? "auto" : "smooth" });
-            return;
+            return true;
         }
 
         const el = container.querySelector<HTMLElement>(`[data-lyric-index="${index}"]`);
-        if (!el) return;
+        if (!el) return false;
 
         const containerRect = container.getBoundingClientRect();
         const lineRect = el.getBoundingClientRect();
@@ -115,6 +122,7 @@
                 container.clientHeight * 0.36
         );
         container.scrollTo({ top: targetTop, behavior: instant ? "auto" : "smooth" });
+        return true;
     }
 
     $effect(() => {
@@ -223,12 +231,21 @@
         const isNewTrack = currentTrackId !== lastAutoScrollTrackId;
         if (!isNewTrack && idx === lastScrolledIndex) return;
 
-        lastAutoScrollTrackId = currentTrackId;
-        lastScrolledIndex = idx;
-
-        requestAnimationFrame(() => {
-            scrollToActive(idx, isNewTrack);
+        const frame = requestAnimationFrame(() => {
+            if (
+                currentTrackId !== (track?.trackId ?? "") ||
+                idx !== activeIndex ||
+                autoScrollPaused ||
+                result?.status !== "synced"
+            ) {
+                return;
+            }
+            if (scrollToActive(idx, isNewTrack)) {
+                lastAutoScrollTrackId = currentTrackId;
+                lastScrolledIndex = idx;
+            }
         });
+        return () => cancelAnimationFrame(frame);
     });
 </script>
 

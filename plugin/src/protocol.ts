@@ -34,7 +34,13 @@ export type BridgeEvent =
     | { type: "auth"; token: string }
     | { type: "ping" }
     | { type: "now_playing"; nowPlaying: NowPlaying | null }
-    | { type: "playback_state"; isPlaying: boolean; progressMs: number; updatedAtMs: number }
+    | {
+        type: "playback_state";
+        isPlaying: boolean;
+        progressMs: number;
+        updatedAtMs: number;
+        isSeek: boolean;
+    }
     | {
         type: "ack";
         action: string;

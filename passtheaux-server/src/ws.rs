@@ -456,9 +456,10 @@ async fn handle_bridge(
                     is_playing,
                     progress_ms,
                     updated_at_ms,
+                    is_seek,
                 }) => {
                     state
-                        .update_playback_state(is_playing, progress_ms, updated_at_ms)
+                        .update_playback_state(is_playing, progress_ms, updated_at_ms, is_seek)
                         .await;
                 }
                 Ok(BridgeEvent::Ack {

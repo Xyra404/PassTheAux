@@ -178,6 +178,8 @@ pub struct NowPlaying {
     pub is_playing: bool,
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub seek_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +279,8 @@ pub enum BridgeEvent {
         progress_ms: u64,
         #[serde(default, rename = "updatedAtMs")]
         updated_at_ms: u64,
+        #[serde(default, rename = "isSeek")]
+        is_seek: bool,
     },
     Ack {
         #[serde(deserialize_with = "deserialize_action")]
@@ -309,4 +313,35 @@ pub enum GuestMessage {
     },
     Ping,
     RequestSync,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BridgeEvent;
+
+    #[test]
+    fn playback_state_defaults_seek_marker_for_older_bridges() {
+        let event: BridgeEvent = serde_json::from_str(
+            r#"{"type":"playback_state","isPlaying":true,"progressMs":42000,"updatedAtMs":1700000000000}"#,
+        )
+        .expect("legacy playback state should deserialize");
+
+        assert!(matches!(
+            event,
+            BridgeEvent::PlaybackState { is_seek: false, .. }
+        ));
+    }
+
+    #[test]
+    fn playback_state_preserves_seek_marker() {
+        let event: BridgeEvent = serde_json::from_str(
+            r#"{"type":"playback_state","isPlaying":true,"progressMs":12000,"updatedAtMs":1700000000000,"isSeek":true}"#,
+        )
+        .expect("playback state should deserialize");
+
+        assert!(matches!(
+            event,
+            BridgeEvent::PlaybackState { is_seek: true, .. }
+        ));
+    }
 }

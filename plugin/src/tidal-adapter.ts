@@ -17,6 +17,7 @@ export interface TidalAdapterCallbacks {
         isPlaying: boolean;
         progressMs: number;
         updatedAtMs: number;
+        isSeek: boolean;
     }) => void;
     onPlayerState?: (state: PlayerState) => void;
 }
@@ -26,6 +27,7 @@ const VOLUME_IS_NORMALIZED = false;
 const SEEK_DRIFT_THRESHOLD_MS = 1200;
 const WATCHER_INTERVAL_MS = 1000;
 const SEEK_SETTLE_DELAY_MS = 40;
+const SEEK_CONFIRM_TOLERANCE_MS = 500;
 
 const TRACK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
@@ -354,6 +356,12 @@ export class TidalAdapter {
 
         // Immediate hook on TIDAL's seek Redux action (falls back cleanly to drift watcher below)
         const intercept = getFn(redux, "intercept");
+        let seekInterceptAvailable = false;
+        let driftCandidate: {
+            progressMs: number;
+            observedAtMs: number;
+            direction: -1 | 1;
+        } | null = null;
         if (intercept) {
             let pendingSeekTimer: ReturnType<typeof setTimeout> | null = null;
             try {
@@ -379,9 +387,10 @@ export class TidalAdapter {
                             targetMs !== undefined &&
                             Math.abs(actualMs - this.lastEmitProgressMs) < 200;
 
-                        this.emitPlaybackState(useTarget ? targetMs : actualMs);
+                        this.emitPlaybackState(useTarget ? targetMs : actualMs, true);
                     }, SEEK_SETTLE_DELAY_MS);
                 });
+                seekInterceptAvailable = true;
                 unloads.add(() => {
                     if (pendingSeekTimer !== null) {
                         clearTimeout(pendingSeekTimer);
@@ -399,12 +408,32 @@ export class TidalAdapter {
 
             if (!this.isTransitioning && this.currentTrack) {
                 const actualMs = this.readProgressMs();
+                const now = Date.now();
                 const expectedMs = this.isPlaying
-                    ? this.lastEmitProgressMs + Math.max(0, Date.now() - this.lastEmitAtMs)
+                    ? this.lastEmitProgressMs + Math.max(0, now - this.lastEmitAtMs)
                     : this.lastEmitProgressMs;
+                const driftMs = actualMs - expectedMs;
+                const direction: -1 | 0 | 1 =
+                    driftMs > SEEK_DRIFT_THRESHOLD_MS
+                        ? 1
+                        : driftMs < -SEEK_DRIFT_THRESHOLD_MS
+                          ? -1
+                          : 0;
 
-                if (Math.abs(actualMs - expectedMs) > SEEK_DRIFT_THRESHOLD_MS) {
-                    this.emitPlaybackState(actualMs);
+                if (direction === 0 || (direction < 0 && seekInterceptAvailable)) {
+                    driftCandidate = null;
+                } else if (driftCandidate && driftCandidate.direction === direction) {
+                    const candidateExpectedMs =
+                        driftCandidate.progressMs +
+                        (this.isPlaying ? now - driftCandidate.observedAtMs : 0);
+                    if (Math.abs(actualMs - candidateExpectedMs) <= SEEK_CONFIRM_TOLERANCE_MS) {
+                        driftCandidate = null;
+                        this.emitPlaybackState(actualMs, direction < 0);
+                    } else {
+                        driftCandidate = { progressMs: actualMs, observedAtMs: now, direction };
+                    }
+                } else {
+                    driftCandidate = { progressMs: actualMs, observedAtMs: now, direction };
                 }
             }
 
@@ -416,11 +445,18 @@ export class TidalAdapter {
 
     public getNowPlaying(): NowPlaying | null {
         if (!this.currentTrack) return null;
+        const now = Date.now();
+        const actualProgressMs = this.readProgressMs();
+        const expectedProgressMs = this.isPlaying
+            ? this.lastEmitProgressMs + Math.max(0, now - this.lastEmitAtMs)
+            : this.lastEmitProgressMs;
         return {
             track: this.currentTrack,
-            progressMs: this.readProgressMs(),
+            progressMs: this.clampProgressMs(
+                Math.max(actualProgressMs, expectedProgressMs - SEEK_DRIFT_THRESHOLD_MS)
+            ),
             isPlaying: this.isPlaying,
-            updatedAtMs: Date.now()
+            updatedAtMs: now
         };
     }
 
@@ -467,18 +503,24 @@ export class TidalAdapter {
         return Math.max(0, Math.min(maxMs, Math.round(rawMs)));
     }
 
-    private emitPlaybackState(overrideProgressMs?: number): void {
+    private emitPlaybackState(overrideProgressMs?: number, isSeek = false): void {
         if (this.disposed || !this.callbacks) return;
         const now = Date.now();
         const rawProgress = overrideProgressMs ?? this.readProgressMs();
         const progressMs = this.clampProgressMs(rawProgress);
+        const expectedMs = this.isPlaying
+            ? this.lastEmitProgressMs + Math.max(0, now - this.lastEmitAtMs)
+            : this.lastEmitProgressMs;
+        if (!isSeek && progressMs < expectedMs - SEEK_DRIFT_THRESHOLD_MS) return;
+
         this.progressMs = progressMs;
         this.lastEmitProgressMs = progressMs;
         this.lastEmitAtMs = now;
         this.callbacks.onPlaybackState({
             isPlaying: this.isPlaying,
             progressMs,
-            updatedAtMs: now
+            updatedAtMs: now,
+            isSeek
         });
     }
 
