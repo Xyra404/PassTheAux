@@ -1116,7 +1116,43 @@ export class TidalAdapter {
             }
         });
 
+        const reorderedWasApplied = (queueElements: unknown[] | null): boolean =>
+            queueElements !== null &&
+            wantedIds.every(
+                (id, index) => extractElementTrackId(queueElements[matchedSlots[index]]) === id
+            );
+
+        const moveTrack = getFn(asRecord(asRecord(redux).actions), "playQueue/MOVE_TRACK");
+        if (moveTrack) {
+            const simulatedElements = [...elements];
+            try {
+                for (let index = 0; index < reordered.length; index += 1) {
+                    const targetIndex = matchedSlots[index];
+                    const fromIndex = simulatedElements.indexOf(reordered[index]);
+                    if (fromIndex === -1) continue;
+                    if (fromIndex !== targetIndex) {
+                        await moveTrack({ fromIndex, toIndex: targetIndex });
+                        const [moved] = simulatedElements.splice(fromIndex, 1);
+                        simulatedElements.splice(targetIndex, 0, moved);
+                    }
+                }
+                if (reorderedWasApplied(this.readPlayQueue().elements)) {
+                    return true;
+                }
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                console.warn(
+                    "[PassTheAux Bridge] Tidal MOVE_TRACK action failed; falling back to queue reset:",
+                    sanitizeText(message, 200)
+                );
+            }
+        }
+
         await updatePlayQueue({ elements: nextElements });
-        return true;
+        const wasApplied = reorderedWasApplied(this.readPlayQueue().elements);
+        if (!wasApplied) {
+            console.warn("[PassTheAux Bridge] Tidal did not apply the requested queue order.");
+        }
+        return wasApplied;
     }
 }
