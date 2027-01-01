@@ -22,6 +22,7 @@ Three cooperating components power a room:
 - Automatic host WebSocket reconnection
 - Permanent TidaLuna auto-updating store URL via GitHub Releases
 - Self-contained Docker Compose and native binary release archives
+- Lyric scolling (only when lyrics page is open in Tidal (or atleast tidalfast where I tested.))
 
 ## How It Works
 
