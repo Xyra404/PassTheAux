@@ -50,24 +50,8 @@ TidaLuna / Tidalfast plugin <------------------------+
 6. The bridge updates Tidal's queue via TidaLuna/Tidalfast and reports playback state changes back to the server.
 7. Queue removals and clears wait for bridge acknowledgment and automatically roll back in the server queue if the bridge fails, rejects, or disconnects.
 
-## Repository Layout
-
-```text
-.
-├── passtheaux/           # Tauri desktop host
-│   ├── src/              # SvelteKit frontend
-│   └── src-tauri/        # Rust/Tauri backend
-├── passtheaux-server/    # Axum HTTP & WebSocket server
-│   ├── src/              # Server implementation
-│   ├── static/join.html  # Mobile guest page
-│   ├── Dockerfile        # Locked multi-stage Rust build
-│   └── docker-compose.yml
-├── plugin/               # TidaLuna / Tidalfast bridge plugin
-│   └── src/              # Plugin config and Tidal adapter
-├── .github/workflows/    # Automated release builds
-├── LICENSE               # GNU AGPLv3
-└── README.md
-```
+## Known Issues
+- **Synced lyrics stall or jump (Tidalfast):** Keep the lyrics view open in Tidalfast for smooth playback position updates and accurate lyric syncing in PassTheAux.
 
 ## Prerequisites
 
