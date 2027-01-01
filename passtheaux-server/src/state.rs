@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -13,6 +16,14 @@ use crate::tidal::TidalClient;
 // Excludes visually ambiguous characters (0, O, 1, I, L)
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 6;
+
+const MAX_GUESTS_PER_IP: usize = 16;
+const MAX_CLIENT_RATE_KEYS: usize = 2048;
+const MAX_IP_RATE_KEYS: usize = 2048;
+const IP_ADD_BURST_LIMIT: usize = 5;
+const IP_ADD_BURST_WINDOW: Duration = Duration::from_secs(15);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 128;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub enum WsOut {
@@ -26,6 +37,7 @@ pub struct GuestEntry {
     pub tx: Tx,
     pub name: Option<String>,
     pub client_id: Option<String>,
+    pub ip_key: Option<IpAddr>,
 }
 
 #[derive(Default)]
@@ -40,6 +52,7 @@ pub struct RoomStore {
     pub bridge: Option<(u64, Tx)>,
     pub guests: HashMap<u64, GuestEntry>,
     pub last_add_by_client: HashMap<String, Instant>,
+    pub add_times_by_ip: HashMap<IpAddr, VecDeque<Instant>>,
 }
 
 #[derive(Debug)]
@@ -52,10 +65,192 @@ pub enum EnqueueError {
     RateLimited(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestRejectReason {
+    InvalidRoom,
+    ServerFull,
+    TooManyFromIp,
+}
+
+pub struct IpRateLimiter {
+    buckets: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    max_keys: usize,
+}
+
+impl IpRateLimiter {
+    pub fn new(max_keys: usize) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            max_keys,
+        }
+    }
+
+    pub fn check(&self, ip: IpAddr, max_hits: usize, window: Duration) -> Result<(), u64> {
+        if max_hits == 0 {
+            return Err(window.as_secs().max(1));
+        }
+
+        let key = ip_rate_key(ip);
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !buckets.contains_key(&key) && buckets.len() >= self.max_keys {
+            buckets.retain(|_, hits| {
+                while hits
+                    .front()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) >= window)
+                {
+                    hits.pop_front();
+                }
+                !hits.is_empty()
+            });
+
+            if buckets.len() >= self.max_keys {
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, hits)| hits.back().copied())
+                    .map(|(k, _)| *k)
+                {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+
+        let hits = buckets.entry(key).or_default();
+        while hits
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= window)
+        {
+            hits.pop_front();
+        }
+
+        if hits.len() >= max_hits {
+            let oldest = hits.front().copied().unwrap_or(now);
+            let wait = window
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Err(wait);
+        }
+
+        hits.push_back(now);
+        Ok(())
+    }
+}
+
+struct CacheEntry {
+    value: Value,
+    inserted_at: Instant,
+}
+
+pub struct SearchCache {
+    entries: Mutex<HashMap<String, CacheEntry>>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl SearchCache {
+    pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_entries,
+            ttl,
+        }
+    }
+
+    pub fn get(&self, query: &str) -> Option<Value> {
+        let key = query.trim().to_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get(&key) {
+            if now.saturating_duration_since(entry.inserted_at) < self.ttl {
+                return Some(entry.value.clone());
+            }
+            entries.remove(&key);
+        }
+        None
+    }
+
+    pub fn set(&self, query: &str, value: Value) {
+        let key = query.trim().to_lowercase();
+        if key.is_empty() || key.chars().count() > 200 {
+            return;
+        }
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !entries.contains_key(&key) && entries.len() >= self.max_entries {
+            entries.retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < self.ttl);
+            if entries.len() >= self.max_entries {
+                if let Some(oldest_key) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.inserted_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    entries.remove(&oldest_key);
+                }
+            }
+        }
+        entries.insert(
+            key,
+            CacheEntry {
+                value,
+                inserted_at: now,
+            },
+        );
+    }
+}
+
+pub fn ip_rate_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else if v6.is_loopback() || v6.is_unspecified() {
+                IpAddr::V6(v6)
+            } else {
+                // Group SLAAC/privacy IPv6 addresses by /64 prefix
+                let bits = u128::from(v6) & 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000;
+                IpAddr::V6(Ipv6Addr::from(bits))
+            }
+        }
+    }
+}
+
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn prune_ip_add_times(map: &mut HashMap<IpAddr, VecDeque<Instant>>, now: Instant) {
+    map.retain(|_, hits| {
+        while hits
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= IP_ADD_BURST_WINDOW)
+        {
+            hits.pop_front();
+        }
+        !hits.is_empty()
+    });
+}
+
 pub struct AppState {
     pub config: Config,
     pub tidal: TidalClient,
     pub store: RwLock<RoomStore>,
+    pub room_rl: IpRateLimiter,
+    pub search_rl: IpRateLimiter,
+    pub queue_add_rl: IpRateLimiter,
+    pub ws_upgrade_rl: IpRateLimiter,
+    pub search_cache: SearchCache,
     next_conn_id: AtomicU64,
 }
 
@@ -65,6 +260,11 @@ impl AppState {
             config,
             tidal,
             store: RwLock::new(RoomStore::default()),
+            room_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            search_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            queue_add_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            ws_upgrade_rl: IpRateLimiter::new(MAX_IP_RATE_KEYS),
+            search_cache: SearchCache::new(SEARCH_CACHE_MAX_ENTRIES, SEARCH_CACHE_TTL),
             next_conn_id: AtomicU64::new(1),
         }
     }
@@ -206,22 +406,60 @@ impl AppState {
     }
 
     pub async fn register_guest(&self, conn_id: u64, room_code: &str, tx: Tx) -> bool {
+        self.register_guest_with_ip(conn_id, room_code, None, tx)
+            .await
+            .is_ok()
+    }
+
+    pub async fn register_guest_with_ip(
+        &self,
+        conn_id: u64,
+        room_code: &str,
+        ip: Option<IpAddr>,
+        tx: Tx,
+    ) -> Result<(), GuestRejectReason> {
         let normalized = room_code.trim().to_uppercase();
+        let ip_key = ip.map(ip_rate_key);
         let mut store = self.store.write().await;
-        if store.room_code.as_deref() != Some(normalized.as_str()) {
-            return false;
+
+        if normalized.is_empty() || store.room_code.as_deref() != Some(normalized.as_str()) {
+            return Err(GuestRejectReason::InvalidRoom);
         }
+        if store.guests.len() >= self.config.max_guests {
+            warn!(
+                max_guests = self.config.max_guests,
+                "rejecting guest: server capacity reached"
+            );
+            return Err(GuestRejectReason::ServerFull);
+        }
+        if let Some(key) = ip_key {
+            let from_ip = store
+                .guests
+                .values()
+                .filter(|entry| entry.ip_key == Some(key))
+                .count();
+            if from_ip >= MAX_GUESTS_PER_IP {
+                warn!(
+                    ip = %key,
+                    max_per_ip = MAX_GUESTS_PER_IP,
+                    "rejecting guest: per-IP connection limit reached"
+                );
+                return Err(GuestRejectReason::TooManyFromIp);
+            }
+        }
+
         store.guests.insert(
             conn_id,
             GuestEntry {
                 tx,
                 name: None,
                 client_id: None,
+                ip_key,
             },
         );
         info!(conn_id, guest_count = store.guests.len(), "guest connected");
         Self::broadcast_locked(&mut store);
-        true
+        Ok(())
     }
 
     pub async fn update_guest_meta(
@@ -232,8 +470,12 @@ impl AppState {
     ) {
         let mut store = self.store.write().await;
         if let Some(entry) = store.guests.get_mut(&conn_id) {
-            entry.name = name.map(|s| s.trim().chars().take(32).collect());
-            entry.client_id = client_id.map(|s| s.trim().chars().take(64).collect());
+            entry.name = name
+                .map(|s| sanitize_text(&s, 32))
+                .filter(|s| !s.is_empty());
+            entry.client_id = client_id
+                .map(|s| sanitize_text(&s, 64))
+                .filter(|s| !s.is_empty());
         }
     }
 
@@ -423,6 +665,9 @@ impl AppState {
                 .map(|prev| prev.track.track_id != current.track.track_id)
                 .unwrap_or(true);
             if changed_track {
+                store
+                    .pending_removals
+                    .retain(|_, (_, t)| t.track_id != current.track.track_id);
                 if let Some(pos) = store
                     .queue
                     .iter()
@@ -454,29 +699,35 @@ impl AppState {
         error: Option<&str>,
     ) {
         let mut store = self.store.write().await;
+        let safe_action = sanitize_text(action, 64);
 
         if action == "cmd_queue_remove" {
             if let Some(qid) = queue_item_id {
                 if let Some((orig_pos, track)) = store.pending_removals.remove(qid) {
                     if ok {
-                        info!(action, queue_item_id = qid, "bridge ack ok");
+                        info!(action = %safe_action, queue_item_id = qid, "bridge ack ok");
                         return;
                     }
                     let idx = orig_pos.min(store.queue.len());
                     store.queue.insert(idx, track);
                 } else if ok {
-                    info!(action, queue_item_id = qid, "bridge ack ok");
+                    info!(action = %safe_action, queue_item_id = qid, "bridge ack ok");
                     return;
                 }
             } else if ok {
-                info!(action, "bridge ack ok");
+                info!(action = %safe_action, "bridge ack ok");
                 return;
             }
 
-            let err_msg = error.unwrap_or("Bridge action failed");
-            warn!(action, queue_item_id, error = err_msg, "bridge ack failed; restored track");
+            let err_msg = sanitize_text(error.unwrap_or("Bridge action failed"), 256);
+            warn!(
+                action = %safe_action,
+                queue_item_id,
+                error = %err_msg,
+                "bridge ack failed; restored track"
+            );
             let err_payload = ServerMessage::Error {
-                message: format!("Tidal bridge error ({action}): {err_msg}"),
+                message: format!("Tidal bridge error ({safe_action}): {err_msg}"),
             }
             .to_json();
             store
@@ -487,11 +738,16 @@ impl AppState {
         }
 
         if ok {
-            info!(action, queue_item_id, "bridge ack ok");
+            info!(action = %safe_action, queue_item_id, "bridge ack ok");
             return;
         }
-        let err_msg = error.unwrap_or("Bridge action failed");
-        warn!(action, queue_item_id, error = err_msg, "bridge ack failed");
+        let err_msg = sanitize_text(error.unwrap_or("Bridge action failed"), 256);
+        warn!(
+            action = %safe_action,
+            queue_item_id,
+            error = %err_msg,
+            "bridge ack failed"
+        );
 
         if action == "queue_add" || action == "cmd_queue_add" {
             if let Some(qid) = queue_item_id {
@@ -499,7 +755,7 @@ impl AppState {
             }
         }
         let err_payload = ServerMessage::Error {
-            message: format!("Tidal bridge error ({action}): {err_msg}"),
+            message: format!("Tidal bridge error ({safe_action}): {err_msg}"),
         }
         .to_json();
         store
@@ -511,10 +767,39 @@ impl AppState {
     pub async fn enqueue_track(
         &self,
         room_code: &str,
-        mut track: Track,
+        track: Track,
         client_key: &str,
     ) -> Result<Track, EnqueueError> {
+        self.enqueue_track_inner(room_code, track, client_key, None)
+            .await
+    }
+
+    pub async fn enqueue_track_with_ip(
+        &self,
+        room_code: &str,
+        track: Track,
+        client_key: &str,
+        client_ip: IpAddr,
+    ) -> Result<Track, EnqueueError> {
+        self.enqueue_track_inner(room_code, track, client_key, Some(client_ip))
+            .await
+    }
+
+    async fn enqueue_track_inner(
+        &self,
+        room_code: &str,
+        mut track: Track,
+        client_key: &str,
+        client_ip: Option<IpAddr>,
+    ) -> Result<Track, EnqueueError> {
         let normalized = room_code.trim().to_uppercase();
+        let ip_key = client_ip.map(ip_rate_key);
+        let clean_client_key = sanitize_text(client_key, 64);
+        let effective_client_key = match ip_key {
+            Some(ip) => format!("{ip}|{clean_client_key}"),
+            None => clean_client_key,
+        };
+
         let mut store = self.store.write().await;
 
         if store.room_code.as_deref() != Some(normalized.as_str()) {
@@ -533,10 +818,32 @@ impl AppState {
             return Err(EnqueueError::Duplicate);
         }
 
-        let cooldown = Duration::from_secs(self.config.add_cooldown_secs);
         let now = Instant::now();
+
+        // Per-IP burst limit stops callers who spoof clientId on every request while letting
+        // multiple friends on the same Wi-Fi NAT add songs concurrently.
+        if let Some(ip) = ip_key {
+            if let Some(hits) = store.add_times_by_ip.get_mut(&ip) {
+                while hits
+                    .front()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) >= IP_ADD_BURST_WINDOW)
+                {
+                    hits.pop_front();
+                }
+                if hits.len() >= IP_ADD_BURST_LIMIT {
+                    let oldest = hits.front().copied().unwrap_or(now);
+                    let wait = IP_ADD_BURST_WINDOW
+                        .saturating_sub(now.saturating_duration_since(oldest))
+                        .as_secs()
+                        .max(1);
+                    return Err(EnqueueError::RateLimited(wait));
+                }
+            }
+        }
+
+        let cooldown = Duration::from_secs(self.config.add_cooldown_secs);
         if cooldown > Duration::ZERO {
-            if let Some(prev) = store.last_add_by_client.get(client_key) {
+            if let Some(prev) = store.last_add_by_client.get(&effective_client_key) {
                 let elapsed = now.saturating_duration_since(*prev);
                 if elapsed < cooldown {
                     let wait = (cooldown - elapsed).as_secs().max(1);
@@ -566,12 +873,50 @@ impl AppState {
             return Err(EnqueueError::BridgeOffline);
         }
 
-        store.last_add_by_client.insert(client_key.to_string(), now);
-        if store.last_add_by_client.len() > 256 {
-            let cutoff = Duration::from_secs(300);
-            store
-                .last_add_by_client
-                .retain(|_, ts| now.saturating_duration_since(*ts) < cutoff);
+        if let Some(ip) = ip_key {
+            if !store.add_times_by_ip.contains_key(&ip) && store.add_times_by_ip.len() > 256 {
+                prune_ip_add_times(&mut store.add_times_by_ip, now);
+                if store.add_times_by_ip.len() >= MAX_IP_RATE_KEYS {
+                    if let Some(oldest_key) = store
+                        .add_times_by_ip
+                        .iter()
+                        .min_by_key(|(_, hits)| hits.back().copied())
+                        .map(|(k, _)| *k)
+                    {
+                        store.add_times_by_ip.remove(&oldest_key);
+                    }
+                }
+            }
+            let hits = store.add_times_by_ip.entry(ip).or_default();
+            while hits
+                .front()
+                .is_some_and(|ts| now.saturating_duration_since(*ts) >= IP_ADD_BURST_WINDOW)
+            {
+                hits.pop_front();
+            }
+            hits.push_back(now);
+        }
+
+        if cooldown > Duration::ZERO {
+            if !store.last_add_by_client.contains_key(&effective_client_key)
+                && store.last_add_by_client.len() > 256
+            {
+                let prune_after = cooldown.max(Duration::from_secs(60));
+                store
+                    .last_add_by_client
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < prune_after);
+                if store.last_add_by_client.len() >= MAX_CLIENT_RATE_KEYS {
+                    if let Some(oldest_key) = store
+                        .last_add_by_client
+                        .iter()
+                        .min_by_key(|(_, ts)| **ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        store.last_add_by_client.remove(&oldest_key);
+                    }
+                }
+            }
+            store.last_add_by_client.insert(effective_client_key, now);
         }
 
         store.queue.push(track.clone());

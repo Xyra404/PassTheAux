@@ -3,6 +3,7 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
     <title>PassTheAux — Join Queue</title>
     <style>
         :root {
@@ -40,6 +41,12 @@
         .container {
             max-width: 560px;
             margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .room-view {
             display: flex;
             flex-direction: column;
             gap: 14px;
@@ -267,6 +274,10 @@
             margin-top: 8px;
         }
 
+        .hint.err {
+            color: var(--err);
+        }
+
         .list {
             display: flex;
             flex-direction: column;
@@ -349,17 +360,18 @@
                 <input
                     id="roomCodeInput"
                     type="text"
-                    placeholder="6-char room code"
-                    maxlength="12"
+                    placeholder="Room code"
+                    maxlength="16"
                     autocomplete="off"
                     autocapitalize="characters"
+                    spellcheck="false"
                 />
                 <button class="btn" type="submit">Join</button>
             </form>
-            <div id="entryError" class="hint" style="color: var(--err);"></div>
+            <div id="entryError" class="hint err"></div>
         </section>
 
-        <main id="roomView" class="hidden" style="display: flex; flex-direction: column; gap: 14px;">
+        <main id="roomView" class="room-view hidden">
             <div id="alertBanner" class="banner hidden"></div>
 
             <section class="card">
@@ -377,6 +389,7 @@
                         id="searchInput"
                         type="text"
                         placeholder="Search song or paste Tidal link / ID"
+                        maxlength="180"
                         autocomplete="off"
                     />
                     <button id="searchBtn" class="btn" type="submit">Go</button>
@@ -401,13 +414,36 @@
         (function () {
             "use strict";
 
+            const MAX_ROOM_CODE_LEN = 16;
+            const MAX_QUERY_LEN = 180;
+            const MAX_NAME_LEN = 32;
+            const MAX_COVER_URL_LEN = 512;
+            const WS_PING_INTERVAL_MS = 30000;
+            const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+            const ROOM_CODE_RE = /^[A-Z0-9]{1,16}$/;
+            const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+            const FATAL_CLOSE_REASONS = [
+                "ended the room",
+                "room code changed",
+                "Invalid or expired",
+                "Room is no longer active",
+                "Server guest limit reached",
+                "Too many connections",
+                "Rate limit exceeded"
+            ];
+
+            const memoryStore = new Map();
             const params = new URLSearchParams(location.search);
-            let roomCode = (params.get("room") || "").trim().toUpperCase();
+            const rawInitialRoom = params.get("room") || "";
+            let roomCode = "";
             let socket = null;
+            let pingTimer = null;
             let reconnectTimer = null;
             let reconnectDelay = 1000;
             let stopReconnecting = false;
             let searchTimer = null;
+            let searchController = null;
+            let searchSeq = 0;
             let toastTimer = null;
             let lastState = null;
 
@@ -430,17 +466,65 @@
             const queueCount = document.getElementById("queueCount");
             const toastEl = document.getElementById("toast");
 
-            function getClientId() {
-                let id = localStorage.getItem("pta_client_id");
-                if (!id) {
-                    id = "g_" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
-                    localStorage.setItem("pta_client_id", id);
+            function storageGet(key) {
+                try {
+                    return localStorage.getItem(key);
+                } catch {
+                    return memoryStore.get(key) || null;
                 }
+            }
+
+            function storageSet(key, value) {
+                memoryStore.set(key, value);
+                try {
+                    localStorage.setItem(key, value);
+                } catch {
+                    // Ignore storage failures in restricted/private contexts.
+                }
+            }
+
+            function sanitizeText(raw, maxLen) {
+                if (typeof raw !== "string") return "";
+                return raw.replace(CONTROL_CHARS_RE, "").trim().slice(0, maxLen).trim();
+            }
+
+            function normalizeRoomCode(raw) {
+                if (typeof raw !== "string") return null;
+                const cleaned = raw.trim().toUpperCase();
+                if (!cleaned || cleaned.length > MAX_ROOM_CODE_LEN || !ROOM_CODE_RE.test(cleaned)) {
+                    return null;
+                }
+                return cleaned;
+            }
+
+            function generateClientId() {
+                if (window.crypto && typeof window.crypto.randomUUID === "function") {
+                    return "g_" + window.crypto.randomUUID().replace(/-/g, "");
+                }
+                if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+                    const bytes = new Uint8Array(16);
+                    window.crypto.getRandomValues(bytes);
+                    let hex = "";
+                    for (let i = 0; i < bytes.length; i += 1) {
+                        hex += bytes[i].toString(16).padStart(2, "0");
+                    }
+                    return "g_" + hex;
+                }
+                return "g_" + Date.now().toString(36) + "fallback";
+            }
+
+            function getClientId() {
+                const existing = storageGet("pta_client_id");
+                if (existing && CLIENT_ID_RE.test(existing)) {
+                    return existing;
+                }
+                const id = generateClientId();
+                storageSet("pta_client_id", id);
                 return id;
             }
 
             function getGuestName() {
-                return (localStorage.getItem("pta_guest_name") || "Guest").trim() || "Guest";
+                return sanitizeText(storageGet("pta_guest_name") || "Guest", MAX_NAME_LEN) || "Guest";
             }
 
             function updateNameButton() {
@@ -449,7 +533,7 @@
 
             function showToast(message, isError) {
                 clearTimeout(toastTimer);
-                toastEl.textContent = message;
+                toastEl.textContent = sanitizeText(message, 200);
                 toastEl.classList.toggle("err", Boolean(isError));
                 toastEl.classList.add("show");
                 toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
@@ -460,43 +544,105 @@
                 statusText.textContent = text;
             }
 
-            function safeUrl(url) {
+            function safeCoverUrl(url) {
                 if (typeof url !== "string") return null;
-                if (url.startsWith("https://") || url.startsWith("http://")) return url;
+                const trimmed = url.trim();
+                if (!trimmed || trimmed.length > MAX_COVER_URL_LEN) return null;
+                try {
+                    const parsed = new URL(trimmed);
+                    if (
+                        parsed.protocol !== "https:" ||
+                        parsed.username ||
+                        parsed.password ||
+                        parsed.port
+                    ) {
+                        return null;
+                    }
+                    const host = parsed.hostname.toLowerCase();
+                    if (host === "resources.tidal.com" || host.endsWith(".tidal.com")) {
+                        return parsed.toString();
+                    }
+                } catch {
+                    return null;
+                }
                 return null;
             }
 
             function formatMs(ms) {
-                if (!ms || ms < 0) return "0:00";
+                if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0:00";
                 const totalSec = Math.floor(ms / 1000);
                 const m = Math.floor(totalSec / 60);
                 const s = totalSec % 60;
                 return m + ":" + String(s).padStart(2, "0");
             }
 
-            function makeCoverEl(url, small) {
-                const safe = safeUrl(url);
-                if (safe) {
-                    const img = document.createElement("img");
-                    img.className = small ? "cover sm" : "cover";
-                    img.src = safe;
-                    img.alt = "";
-                    img.loading = "lazy";
-                    return img;
-                }
+            function makePlaceholderCover(small) {
                 const div = document.createElement("div");
                 div.className = small ? "cover sm" : "cover";
                 div.textContent = "♪";
                 return div;
             }
 
+            function makeCoverEl(url, small) {
+                const safe = safeCoverUrl(url);
+                if (!safe) {
+                    return makePlaceholderCover(small);
+                }
+                const img = document.createElement("img");
+                img.className = small ? "cover sm" : "cover";
+                img.src = safe;
+                img.alt = "";
+                img.loading = "lazy";
+                img.decoding = "async";
+                img.referrerPolicy = "no-referrer";
+                img.addEventListener("error", () => {
+                    img.replaceWith(makePlaceholderCover(small));
+                }, { once: true });
+                return img;
+            }
+
+            async function readJsonSafe(res) {
+                const ct = (res.headers.get("content-type") || "").toLowerCase();
+                if (!ct.includes("application/json")) {
+                    return null;
+                }
+                try {
+                    return await res.json();
+                } catch {
+                    return null;
+                }
+            }
+
+            function formatHttpError(res, data, fallback) {
+                if (data && typeof data.error === "string" && data.error.trim()) {
+                    return data.error.trim();
+                }
+                if (res.status === 429) {
+                    const retryAfter = res.headers.get("retry-after");
+                    return retryAfter
+                        ? "Too many requests. Try again in " + retryAfter + "s."
+                        : "Too many requests. Try again shortly.";
+                }
+                return fallback;
+            }
+
+            function isFatalCloseReason(message) {
+                return FATAL_CLOSE_REASONS.some((needle) => message.includes(needle));
+            }
+
+            function clearSocketTimers() {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+                clearInterval(pingTimer);
+                pingTimer = null;
+            }
+
             function renderNowPlaying(np) {
-                nowPlayingBody.innerHTML = "";
                 if (!np || !np.track) {
                     const empty = document.createElement("div");
                     empty.className = "empty";
                     empty.textContent = "Nothing playing right now.";
-                    nowPlayingBody.appendChild(empty);
+                    nowPlayingBody.replaceChildren(empty);
                     return;
                 }
 
@@ -508,16 +654,23 @@
                 meta.className = "track-meta";
                 const title = document.createElement("div");
                 title.className = "track-title";
-                title.textContent = np.track.title || "Unknown Title";
+                title.textContent = sanitizeText(np.track.title, 120) || "Unknown Title";
                 const sub = document.createElement("div");
                 sub.className = "track-sub";
-                sub.textContent = [np.track.artist, np.track.album].filter(Boolean).join(" · ");
+                sub.textContent = [
+                    sanitizeText(np.track.artist, 120),
+                    sanitizeText(np.track.album, 120)
+                ].filter(Boolean).join(" · ");
                 meta.appendChild(title);
                 meta.appendChild(sub);
                 row.appendChild(meta);
-                nowPlayingBody.appendChild(row);
 
-                if (np.track.durationMs > 0) {
+                const nodes = [row];
+                const durationMs = typeof np.track.durationMs === "number" && Number.isFinite(np.track.durationMs)
+                    ? np.track.durationMs
+                    : 0;
+
+                if (durationMs > 0) {
                     const wrap = document.createElement("div");
                     wrap.className = "progress-wrap";
 
@@ -533,13 +686,17 @@
                     const cur = document.createElement("span");
                     cur.id = "progressCur";
                     const dur = document.createElement("span");
-                    dur.textContent = formatMs(np.track.durationMs);
+                    dur.textContent = formatMs(durationMs);
                     times.appendChild(cur);
                     times.appendChild(dur);
 
                     wrap.appendChild(bar);
                     wrap.appendChild(times);
-                    nowPlayingBody.appendChild(wrap);
+                    nodes.push(wrap);
+                }
+
+                nowPlayingBody.replaceChildren(...nodes);
+                if (durationMs > 0) {
                     tickProgress();
                 }
             }
@@ -548,19 +705,25 @@
                 const np = lastState && lastState.nowPlaying;
                 const fill = document.getElementById("progressFill");
                 const cur = document.getElementById("progressCur");
-                if (!np || !np.track || !np.track.durationMs || !fill || !cur) return;
+                if (!np || !np.track || !fill || !cur) return;
 
-                let elapsed = np.progressMs || 0;
-                if (np.isPlaying && np.updatedAtMs) {
+                const durationMs = typeof np.track.durationMs === "number" && Number.isFinite(np.track.durationMs)
+                    ? np.track.durationMs
+                    : 0;
+                if (durationMs <= 0) return;
+
+                let elapsed = typeof np.progressMs === "number" && Number.isFinite(np.progressMs)
+                    ? np.progressMs
+                    : 0;
+                if (np.isPlaying && typeof np.updatedAtMs === "number" && Number.isFinite(np.updatedAtMs)) {
                     elapsed += Math.max(0, Date.now() - np.updatedAtMs);
                 }
-                elapsed = Math.min(elapsed, np.track.durationMs);
-                fill.style.width = ((elapsed / np.track.durationMs) * 100).toFixed(2) + "%";
+                elapsed = Math.min(Math.max(0, elapsed), durationMs);
+                fill.style.width = ((elapsed / durationMs) * 100).toFixed(2) + "%";
                 cur.textContent = formatMs(elapsed);
             }
 
             function renderQueue(queue) {
-                queueList.innerHTML = "";
                 const items = Array.isArray(queue) ? queue : [];
                 queueCount.textContent = String(items.length);
 
@@ -568,11 +731,13 @@
                     const empty = document.createElement("div");
                     empty.className = "empty";
                     empty.textContent = "Queue is empty — add something above.";
-                    queueList.appendChild(empty);
+                    queueList.replaceChildren(empty);
                     return;
                 }
 
+                const nodes = [];
                 for (const track of items) {
+                    if (!track || typeof track !== "object") continue;
                     const row = document.createElement("div");
                     row.className = "list-item";
                     row.appendChild(makeCoverEl(track.coverUrl, true));
@@ -581,36 +746,40 @@
                     meta.className = "track-meta";
                     const title = document.createElement("div");
                     title.className = "track-title";
-                    title.textContent = track.title;
+                    title.textContent = sanitizeText(track.title, 120) || "Unknown Title";
                     const sub = document.createElement("div");
                     sub.className = "track-sub";
-                    sub.textContent = track.artist;
+                    sub.textContent = sanitizeText(track.artist, 120) || "Unknown Artist";
                     meta.appendChild(title);
                     meta.appendChild(sub);
 
-                    if (track.addedBy) {
+                    const addedBy = sanitizeText(track.addedBy, MAX_NAME_LEN);
+                    if (addedBy) {
                         const tag = document.createElement("div");
                         tag.className = "added-tag";
-                        tag.textContent = "Added by " + track.addedBy;
+                        tag.textContent = "Added by " + addedBy;
                         meta.appendChild(tag);
                     }
 
                     row.appendChild(meta);
 
-                    if (track.durationMs > 0) {
+                    if (typeof track.durationMs === "number" && track.durationMs > 0) {
                         const dur = document.createElement("div");
                         dur.className = "duration";
                         dur.textContent = formatMs(track.durationMs);
                         row.appendChild(dur);
                     }
 
-                    queueList.appendChild(row);
+                    nodes.push(row);
                 }
+
+                queueList.replaceChildren(...nodes);
             }
 
             function renderState(state) {
+                if (!state || typeof state !== "object") return;
                 lastState = state;
-                roomPill.textContent = state.roomCode ? "Room " + state.roomCode : "";
+                roomPill.textContent = state.roomCode ? "Room " + sanitizeText(state.roomCode, MAX_ROOM_CODE_LEN) : "";
 
                 if (state.locked) {
                     alertBanner.textContent = "The host locked the queue right now.";
@@ -622,7 +791,8 @@
                     setStatus("err", "Player offline");
                 } else {
                     alertBanner.className = "banner hidden";
-                    setStatus("live", "Live · " + (state.guestCount || 1) + " listening");
+                    const count = typeof state.guestCount === "number" && state.guestCount > 0 ? state.guestCount : 1;
+                    setStatus("live", "Live · " + count + " listening");
                 }
 
                 renderNowPlaying(state.nowPlaying);
@@ -630,14 +800,16 @@
             }
 
             function renderSearchResults(results) {
-                searchResults.innerHTML = "";
-                if (!results || !results.length) {
+                const items = Array.isArray(results) ? results : [];
+                if (!items.length) {
+                    searchResults.replaceChildren();
                     searchResults.classList.add("hidden");
                     return;
                 }
-                searchResults.classList.remove("hidden");
 
-                for (const track of results) {
+                const nodes = [];
+                for (const track of items) {
+                    if (!track || typeof track !== "object" || typeof track.trackId !== "string") continue;
                     const row = document.createElement("div");
                     row.className = "list-item";
                     row.appendChild(makeCoverEl(track.coverUrl, true));
@@ -646,12 +818,13 @@
                     meta.className = "track-meta";
                     const title = document.createElement("div");
                     title.className = "track-title";
-                    title.textContent = track.title;
+                    title.textContent = sanitizeText(track.title, 120) || "Unknown Title";
                     const sub = document.createElement("div");
                     sub.className = "track-sub";
-                    sub.textContent = [track.artist, track.durationMs ? formatMs(track.durationMs) : ""]
-                        .filter(Boolean)
-                        .join(" · ");
+                    sub.textContent = [
+                        sanitizeText(track.artist, 120),
+                        track.durationMs > 0 ? formatMs(track.durationMs) : ""
+                    ].filter(Boolean).join(" · ");
                     meta.appendChild(title);
                     meta.appendChild(sub);
                     row.appendChild(meta);
@@ -663,37 +836,54 @@
                     addBtn.addEventListener("click", () => addTrack(track, addBtn));
                     row.appendChild(addBtn);
 
-                    searchResults.appendChild(row);
+                    nodes.push(row);
                 }
+
+                searchResults.replaceChildren(...nodes);
+                searchResults.classList.toggle("hidden", nodes.length === 0);
             }
 
             async function runSearch() {
-                const q = searchInput.value.trim();
-                if (!q) {
+                const q = sanitizeText(searchInput.value, MAX_QUERY_LEN);
+                if (!q || !roomCode) {
                     searchHint.textContent = "";
                     renderSearchResults([]);
                     return;
                 }
 
+                if (searchController) {
+                    searchController.abort();
+                }
+                const controller = new AbortController();
+                searchController = controller;
+                const reqId = ++searchSeq;
+
                 searchHint.textContent = "Searching...";
                 try {
                     const res = await fetch(
-                        "/api/search?room=" + encodeURIComponent(roomCode) + "&q=" + encodeURIComponent(q)
+                        "/api/search?room=" + encodeURIComponent(roomCode) + "&q=" + encodeURIComponent(q),
+                        { signal: controller.signal }
                     );
-                    const data = await res.json();
+                    if (reqId !== searchSeq) return;
+                    const data = await readJsonSafe(res);
                     if (!res.ok) {
-                        searchHint.textContent = data.error || "Search failed.";
+                        searchHint.textContent = formatHttpError(res, data, "Search failed.");
                         renderSearchResults([]);
                         return;
                     }
-                    searchHint.textContent = data.message || (data.results.length ? "" : "No matching tracks found.");
-                    renderSearchResults(data.results || []);
-                } catch {
+                    const results = data && Array.isArray(data.results) ? data.results : [];
+                    const message = data && typeof data.message === "string" ? data.message : "";
+                    searchHint.textContent = message || (results.length ? "" : "No matching tracks found.");
+                    renderSearchResults(results);
+                } catch (err) {
+                    if (err && err.name === "AbortError") return;
+                    if (reqId !== searchSeq) return;
                     searchHint.textContent = "Network error while searching.";
                 }
             }
 
             async function addTrack(track, btn) {
+                if (!roomCode) return;
                 btn.disabled = true;
                 try {
                     const res = await fetch("/api/queue/add", {
@@ -702,21 +892,26 @@
                         body: JSON.stringify({
                             room: roomCode,
                             trackId: track.trackId,
-                            title: track.title,
-                            artist: track.artist,
-                            album: track.album || null,
-                            coverUrl: track.coverUrl || null,
-                            durationMs: track.durationMs || 0,
+                            title: sanitizeText(track.title, 120),
+                            artist: sanitizeText(track.artist, 120),
+                            album: track.album ? sanitizeText(track.album, 120) : null,
+                            coverUrl: safeCoverUrl(track.coverUrl),
+                            durationMs: typeof track.durationMs === "number" && Number.isFinite(track.durationMs)
+                                ? Math.max(0, Math.floor(track.durationMs))
+                                : 0,
                             addedBy: getGuestName(),
                             clientId: getClientId()
                         })
                     });
-                    const data = await res.json();
+                    const data = await readJsonSafe(res);
                     if (!res.ok) {
-                        showToast(data.error || "Could not add track.", true);
+                        showToast(formatHttpError(res, data, "Could not add track."), true);
                         return;
                     }
-                    showToast("Added \"" + (data.track ? data.track.title : track.title) + "\"");
+                    const addedTitle = data && data.track && typeof data.track.title === "string"
+                        ? data.track.title
+                        : track.title;
+                    showToast("Added \"" + sanitizeText(addedTitle, 120) + "\"");
                     searchInput.value = "";
                     searchHint.textContent = "";
                     renderSearchResults([]);
@@ -727,12 +922,25 @@
                 }
             }
 
-            function showEntry(errMessage) {
-                if (socket) {
-                    stopReconnecting = true;
-                    socket.close();
-                    socket = null;
+            function showEntry(errMessage, clearQueryParam) {
+                stopReconnecting = true;
+                clearSocketTimers();
+                if (searchController) {
+                    searchController.abort();
+                    searchController = null;
                 }
+                if (socket) {
+                    const prev = socket;
+                    socket = null;
+                    prev.close();
+                }
+                if (clearQueryParam) {
+                    const cleanUrl = new URL(location.href);
+                    cleanUrl.searchParams.delete("room");
+                    history.replaceState(null, "", cleanUrl.toString());
+                }
+                roomCode = "";
+                lastState = null;
                 roomView.classList.add("hidden");
                 entryCard.classList.remove("hidden");
                 entryError.textContent = errMessage || "";
@@ -741,66 +949,85 @@
 
             function connectWs() {
                 if (!roomCode || stopReconnecting) return;
-                clearTimeout(reconnectTimer);
+                clearSocketTimers();
+
+                if (socket) {
+                    const prev = socket;
+                    socket = null;
+                    prev.close();
+                }
 
                 const proto = location.protocol === "https:" ? "wss:" : "ws:";
                 const url = proto + "//" + location.host + "/ws?role=guest&room=" + encodeURIComponent(roomCode);
-                socket = new WebSocket(url);
+                const ws = new WebSocket(url);
+                socket = ws;
 
-                socket.onopen = function () {
+                ws.onopen = function () {
+                    if (socket !== ws) return;
                     reconnectDelay = 1000;
-                    socket.send(JSON.stringify({
+                    ws.send(JSON.stringify({
                         type: "join",
                         name: getGuestName(),
                         clientId: getClientId()
                     }));
+                    pingTimer = setInterval(function () {
+                        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+                            ws.send(JSON.stringify({ type: "ping" }));
+                        }
+                    }, WS_PING_INTERVAL_MS);
                 };
 
-                socket.onmessage = function (ev) {
+                ws.onmessage = function (ev) {
+                    if (socket !== ws || typeof ev.data !== "string") return;
                     let msg;
                     try {
                         msg = JSON.parse(ev.data);
                     } catch {
                         return;
                     }
+                    if (!msg || typeof msg !== "object") return;
 
                     if (msg.type === "state_sync" && msg.state) {
                         renderState(msg.state);
-                    } else if (msg.type === "error" && msg.message) {
+                    } else if (msg.type === "error" && typeof msg.message === "string") {
                         showToast(msg.message, true);
-                        if (
-                            msg.message.includes("ended the room") ||
-                            msg.message.includes("room code changed") ||
-                            msg.message.includes("Invalid or expired")
-                        ) {
-                            showEntry(msg.message);
+                        if (isFatalCloseReason(msg.message)) {
+                            showEntry(msg.message, true);
                         }
                     }
                 };
 
-                socket.onclose = function () {
+                ws.onclose = function () {
+                    if (socket !== ws) return;
+                    socket = null;
+                    clearSocketTimers();
                     if (stopReconnecting) return;
                     setStatus("warn", "Reconnecting...");
-                    reconnectTimer = setTimeout(connectWs, reconnectDelay);
-                    reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+                    const jitter = Math.floor(Math.random() * 400);
+                    reconnectTimer = setTimeout(connectWs, reconnectDelay + jitter);
+                    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
                 };
             }
 
-            async function enterRoom(code) {
-                roomCode = (code || "").trim().toUpperCase();
-                if (!roomCode) {
-                    showEntry("");
+            async function enterRoom(rawCode) {
+                const normalized = normalizeRoomCode(rawCode);
+                if (!normalized) {
+                    showEntry(rawCode && String(rawCode).trim() ? "Invalid room code format." : "", true);
                     return;
                 }
 
                 try {
-                    const res = await fetch("/api/room?room=" + encodeURIComponent(roomCode));
-                    const data = await res.json();
-                    if (!res.ok) {
-                        showEntry(data.error || "Invalid or expired room code.");
+                    const res = await fetch("/api/room?room=" + encodeURIComponent(normalized));
+                    const data = await readJsonSafe(res);
+                    if (!res.ok || !data) {
+                        showEntry(
+                            formatHttpError(res, data, "Invalid or expired room code."),
+                            res.status === 404
+                        );
                         return;
                     }
 
+                    roomCode = normalized;
                     const newUrl = new URL(location.href);
                     newUrl.searchParams.set("room", roomCode);
                     history.replaceState(null, "", newUrl.toString());
@@ -808,18 +1035,19 @@
                     stopReconnecting = false;
                     entryCard.classList.add("hidden");
                     roomView.classList.remove("hidden");
+                    entryError.textContent = "";
                     renderState(data);
                     connectWs();
                 } catch {
-                    showEntry("Could not reach server.");
+                    showEntry("Could not reach server.", false);
                 }
             }
 
             nameBtn.addEventListener("click", function () {
                 const next = prompt("Display name shown in the queue:", getGuestName());
                 if (next === null) return;
-                const trimmed = next.trim().slice(0, 32) || "Guest";
-                localStorage.setItem("pta_guest_name", trimmed);
+                const trimmed = sanitizeText(next, MAX_NAME_LEN) || "Guest";
+                storageSet("pta_guest_name", trimmed);
                 updateNameButton();
                 if (socket && socket.readyState === WebSocket.OPEN) {
                     socket.send(JSON.stringify({
@@ -845,6 +1073,10 @@
                 clearTimeout(searchTimer);
                 const val = searchInput.value.trim();
                 if (!val) {
+                    if (searchController) {
+                        searchController.abort();
+                        searchController = null;
+                    }
                     searchHint.textContent = "";
                     renderSearchResults([]);
                     return;
@@ -859,11 +1091,11 @@
             setInterval(tickProgress, 500);
             updateNameButton();
 
-            if (roomCode) {
-                roomCodeInput.value = roomCode;
-                enterRoom(roomCode);
+            if (rawInitialRoom.trim()) {
+                roomCodeInput.value = rawInitialRoom.trim().slice(0, MAX_ROOM_CODE_LEN);
+                enterRoom(rawInitialRoom);
             } else {
-                showEntry("");
+                showEntry("", false);
             }
         })();
     </script>

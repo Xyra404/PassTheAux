@@ -22,7 +22,7 @@
             }
         ],
         "security": {
-            "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline';"
+            "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://lrclib.net; img-src 'self' data: https://resources.tidal.com https://*.tidal.com; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';"
         }
     },
     "bundle": {

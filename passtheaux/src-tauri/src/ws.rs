@@ -7,13 +7,21 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message;
-use url::Url;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use url::{Host, Url};
 
 pub const SNAPSHOT_EVENT: &str = "client-snapshot";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_WS_WRITE_BUFFER_BYTES: usize = 512 * 1024;
 
 pub struct AppState {
     pub config: RwLock<AppConfig>,
@@ -21,6 +29,7 @@ pub struct AppState {
     pub snapshot: RwLock<ClientSnapshot>,
     pub cmd_tx: Mutex<Option<mpsc::Sender<HostCommand>>>,
     pub shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
+    pub save_lock: Mutex<()>,
     pub generation: AtomicU64,
 }
 
@@ -32,6 +41,7 @@ impl AppState {
             snapshot: RwLock::new(ClientSnapshot::default()),
             cmd_tx: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
+            save_lock: Mutex::new(()),
             generation: AtomicU64::new(0),
         }
     }
@@ -39,6 +49,31 @@ impl AppState {
 
 pub fn emit_snapshot(app: &AppHandle, snapshot: &ClientSnapshot) {
     let _ = app.emit(SNAPSHOT_EVENT, snapshot);
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+fn allow_insecure_ws_from_env() -> bool {
+    std::env::var("PASSTHEAUX_ALLOW_INSECURE_WS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 fn build_ws_url(raw_url: &str) -> Result<Url, String> {
@@ -50,6 +85,16 @@ fn build_ws_url(raw_url: &str) -> Result<Url, String> {
     let mut parsed =
         Url::parse(trimmed).map_err(|e| format!("Invalid server URL '{trimmed}': {e}"))?;
 
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Server URL must not contain embedded credentials.".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("Server URL must not contain a URL fragment.".to_string());
+    }
+    if parsed.host().is_none() {
+        return Err("Server URL must include a valid host.".to_string());
+    }
+
     let ws_scheme = match parsed.scheme() {
         "https" | "wss" => "wss",
         "http" | "ws" => "ws",
@@ -59,6 +104,13 @@ fn build_ws_url(raw_url: &str) -> Result<Url, String> {
             ));
         }
     };
+
+    if ws_scheme == "ws" && !is_loopback_host(&parsed) && !allow_insecure_ws_from_env() {
+        return Err(
+            "Refusing insecure ws:// connection to a non-local host because it would expose your host token. Use https:// or wss:// (or set PASSTHEAUX_ALLOW_INSECURE_WS=1 only for a trusted LAN/Tailscale tunnel)."
+                .to_string(),
+        );
+    }
 
     parsed
         .set_scheme(ws_scheme)
@@ -71,6 +123,10 @@ fn build_ws_url(raw_url: &str) -> Result<Url, String> {
         format!("{base_path}/ws")
     };
     parsed.set_path(&ws_path);
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .append_pair("role", "host");
 
     Ok(parsed)
 }
@@ -95,6 +151,26 @@ pub async fn start_connection(app: AppHandle, state: Arc<AppState>) {
         }
     };
 
+    let host_token = config.host_token.trim().to_string();
+    if host_token.is_empty() {
+        let mut snap = state.snapshot.write().await;
+        snap.status = ConnectionStatus::Disconnected;
+        snap.last_error = Some("Host token is empty. Configure it in Settings.".to_string());
+        emit_snapshot(&app, &snap);
+        return;
+    }
+    if host_token
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        let mut snap = state.snapshot.write().await;
+        snap.status = ConnectionStatus::Disconnected;
+        snap.last_error =
+            Some("Host token must not contain whitespace or control characters.".to_string());
+        emit_snapshot(&app, &snap);
+        return;
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     *state.shutdown_tx.lock().await = Some(shutdown_tx);
 
@@ -110,7 +186,7 @@ pub async fn start_connection(app: AppHandle, state: Arc<AppState>) {
         state,
         gen,
         ws_url,
-        config.host_token,
+        host_token,
         shutdown_rx,
     ));
 }
@@ -142,6 +218,10 @@ async fn run_ws_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_write_buffer_size(MAX_WS_WRITE_BUFFER_BYTES);
 
     loop {
         if !is_current(&state, gen) || *shutdown_rx.borrow() {
@@ -161,31 +241,32 @@ async fn run_ws_loop(
             }
         };
 
-        let trimmed_token = host_token.trim();
-        if !trimmed_token.is_empty() {
-            match HeaderValue::from_str(&format!("Bearer {trimmed_token}")) {
-                Ok(val) => {
-                    request.headers_mut().insert(AUTHORIZATION, val);
+        match HeaderValue::from_str(&format!("Bearer {host_token}")) {
+            Ok(mut val) => {
+                val.set_sensitive(true);
+                request.headers_mut().insert(AUTHORIZATION, val);
+            }
+            Err(_) => {
+                if is_current(&state, gen) {
+                    let mut snap = state.snapshot.write().await;
+                    snap.status = ConnectionStatus::Disconnected;
+                    snap.last_error = Some("Host token contains invalid header characters.".to_string());
+                    emit_snapshot(&app, &snap);
                 }
-                Err(e) => {
-                    if is_current(&state, gen) {
-                        let mut snap = state.snapshot.write().await;
-                        snap.status = ConnectionStatus::Disconnected;
-                        snap.last_error = Some(format!("Invalid host token: {e}"));
-                        emit_snapshot(&app, &snap);
-                    }
-                    return;
-                }
+                return;
             }
         }
 
         let connect_result = tokio::select! {
-            res = tokio_tungstenite::connect_async(request) => res,
+            res = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false),
+            ) => res,
             _ = shutdown_rx.changed() => return,
         };
 
         let disconnect_reason = match connect_result {
-            Ok((ws_stream, _)) => {
+            Ok(Ok((ws_stream, _))) => {
                 if !is_current(&state, gen) {
                     return;
                 }
@@ -204,8 +285,9 @@ async fn run_ws_loop(
 
                 let _ = out_tx.send(HostCommand::RequestSync).await;
 
-                let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
+                let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
                 heartbeat.tick().await;
+                let mut last_rx = Instant::now();
 
                 let reason = loop {
                     tokio::select! {
@@ -229,6 +311,9 @@ async fn run_ws_loop(
                             }
                         }
                         _ = heartbeat.tick() => {
+                            if last_rx.elapsed() >= IDLE_TIMEOUT {
+                                break "Connection timed out (no response from server)".to_string();
+                            }
                             if let Err(e) = write.send(Message::Ping(vec![].into())).await {
                                 break format!("Heartbeat failed: {e}");
                             }
@@ -236,9 +321,11 @@ async fn run_ws_loop(
                         maybe_msg = read.next() => {
                             match maybe_msg {
                                 Some(Ok(Message::Text(text))) => {
+                                    last_rx = Instant::now();
                                     handle_server_text(&app, &state, gen, text.as_str()).await;
                                 }
                                 Some(Ok(Message::Ping(payload))) => {
+                                    last_rx = Instant::now();
                                     if let Err(e) = write.send(Message::Pong(payload)).await {
                                         break format!("Pong failed: {e}");
                                     }
@@ -250,7 +337,9 @@ async fn run_ws_loop(
                                         .unwrap_or_else(|| "Server closed connection".to_string());
                                     break detail;
                                 }
-                                Some(Ok(_)) => {}
+                                Some(Ok(_)) => {
+                                    last_rx = Instant::now();
+                                }
                                 Some(Err(e)) => break format!("WebSocket error: {e}"),
                                 None => break "Connection closed".to_string(),
                             }
@@ -263,7 +352,26 @@ async fn run_ws_loop(
                 }
                 reason
             }
-            Err(e) => e.to_string(),
+            Ok(Err(WsError::Http(resp)))
+                if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
+            {
+                if is_current(&state, gen) {
+                    let msg = match resp.status() {
+                        StatusCode::UNAUTHORIZED => {
+                            "Authentication failed (HTTP 401): check your host token.".to_string()
+                        }
+                        _ => "Connection rejected by server policy (HTTP 403).".to_string(),
+                    };
+                    let mut snap = state.snapshot.write().await;
+                    snap.status = ConnectionStatus::Disconnected;
+                    snap.room.bridge_connected = false;
+                    snap.last_error = Some(msg);
+                    emit_snapshot(&app, &snap);
+                }
+                return;
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "Connection attempt timed out".to_string(),
         };
 
         if !is_current(&state, gen) || *shutdown_rx.borrow() {
@@ -310,7 +418,10 @@ async fn handle_server_text(app: &AppHandle, state: &Arc<AppState>, gen: u64, ra
         }
         Ok(ServerMessage::Pong) => {}
         Err(e) => {
-            eprintln!("[PassTheAux] Unrecognized server message ({e}): {raw}");
+            eprintln!(
+                "[PassTheAux] Unrecognized server message ({e}; {} bytes)",
+                raw.len()
+            );
             let mut snap = state.snapshot.write().await;
             snap.last_error = Some(format!("Invalid message from server: {e}"));
             emit_snapshot(app, &snap);

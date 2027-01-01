@@ -1,12 +1,23 @@
+use std::collections::HashSet;
 use std::env;
+use std::fmt;
 
-#[derive(Debug, Clone)]
+use reqwest::Url;
+
+const MIN_TOKEN_LEN: usize = 32;
+const MIN_TOKEN_DISTINCT_CHARS: usize = 6;
+const DEFAULT_MAX_GUESTS: usize = 100;
+const MAX_ALLOWED_COOLDOWN_SECS: u64 = 300;
+
+#[derive(Clone)]
 pub struct Config {
     pub bind_addr: String,
     pub public_base_url: String,
     pub host_token: String,
     pub bridge_token: String,
     pub allowed_origins: Vec<String>,
+    pub trust_proxy: bool,
+    pub max_guests: usize,
     pub tidal_client_id: Option<String>,
     pub tidal_client_secret: Option<String>,
     pub tidal_country_code: String,
@@ -14,41 +25,87 @@ pub struct Config {
     pub add_cooldown_secs: u64,
 }
 
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("public_base_url", &self.public_base_url)
+            .field("host_token", &"<redacted>")
+            .field("bridge_token", &"<redacted>")
+            .field("allowed_origins", &self.allowed_origins)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("max_guests", &self.max_guests)
+            .field("tidal_client_id", &self.tidal_client_id)
+            .field(
+                "tidal_client_secret",
+                &self.tidal_client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tidal_country_code", &self.tidal_country_code)
+            .field("max_queue_len", &self.max_queue_len)
+            .field("add_cooldown_secs", &self.add_cooldown_secs)
+            .finish()
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8787".to_string());
         let public_base_url = env::var("PUBLIC_BASE_URL")
             .unwrap_or_else(|_| "http://localhost:8787".to_string())
+            .trim()
             .trim_end_matches('/')
             .to_string();
+        validate_public_base_url(&public_base_url)?;
+
+        let allow_weak_tokens = parse_bool_env("ALLOW_WEAK_TOKENS", false)?;
 
         let host_token = env::var("HOST_TOKEN")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
-        if host_token.is_empty() {
-            return Err("HOST_TOKEN must be set and non-empty".to_string());
-        }
+        validate_token("HOST_TOKEN", &host_token, allow_weak_tokens)?;
 
         let bridge_token = env::var("BRIDGE_TOKEN")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
-        if bridge_token.is_empty() {
-            return Err("BRIDGE_TOKEN must be set and non-empty".to_string());
+        validate_token("BRIDGE_TOKEN", &bridge_token, allow_weak_tokens)?;
+
+        if host_token == bridge_token {
+            return Err("HOST_TOKEN and BRIDGE_TOKEN must be distinct".to_string());
         }
 
-        let allowed_origins = env::var("ALLOWED_ORIGINS")
+        let mut allowed_origins = Vec::new();
+        for entry in env::var("ALLOWED_ORIGINS")
             .unwrap_or_default()
             .split(',')
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .collect();
+        {
+            if entry == "*" {
+                return Err(
+                    "ALLOWED_ORIGINS must not contain wildcard '*'".to_string(),
+                );
+            }
+            let normalized = parse_origin(entry)
+                .map_err(|e| format!("Invalid entry in ALLOWED_ORIGINS ('{entry}'): {e}"))?;
+            if !allowed_origins.contains(&normalized) {
+                allowed_origins.push(normalized);
+            }
+        }
+
+        let trust_proxy = parse_bool_env("TRUST_PROXY", false)?;
+
+        let max_guests = env::var("MAX_GUESTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0 && v <= 1000)
+            .unwrap_or(DEFAULT_MAX_GUESTS);
 
         let tidal_client_id = non_empty_env("TIDAL_CLIENT_ID");
         let tidal_client_secret = non_empty_env("TIDAL_CLIENT_SECRET");
         let tidal_country_code = env::var("TIDAL_COUNTRY_CODE")
             .map(|s| s.trim().to_uppercase())
             .ok()
-            .filter(|s| !s.is_empty())
+            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
             .unwrap_or_else(|| "FR".to_string());
 
         let max_queue_len = env::var("MAX_QUEUE_LEN")
@@ -60,6 +117,7 @@ impl Config {
         let add_cooldown_secs = env::var("ADD_COOLDOWN_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v <= MAX_ALLOWED_COOLDOWN_SECS)
             .unwrap_or(2);
 
         Ok(Self {
@@ -68,12 +126,30 @@ impl Config {
             host_token,
             bridge_token,
             allowed_origins,
+            trust_proxy,
+            max_guests,
             tidal_client_id,
             tidal_client_secret,
             tidal_country_code,
             max_queue_len,
             add_cooldown_secs,
         })
+    }
+
+    pub fn public_origin(&self) -> Option<String> {
+        let url = Url::parse(&self.public_base_url).ok()?;
+        let origin = url.origin();
+        origin.is_tuple().then(|| origin.ascii_serialization())
+    }
+
+    pub fn is_origin_allowed(&self, raw_origin: &str) -> bool {
+        let Ok(normalized) = parse_origin(raw_origin.trim()) else {
+            return false;
+        };
+        if self.public_origin().as_deref() == Some(normalized.as_str()) {
+            return true;
+        }
+        self.allowed_origins.iter().any(|allowed| allowed == &normalized)
     }
 }
 
@@ -82,4 +158,105 @@ fn non_empty_env(name: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
+    let Some(raw) = non_empty_env(name) else {
+        return Ok(default);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "{name} must be a boolean value (true/false or 1/0)"
+        )),
+    }
+}
+
+fn validate_token(name: &str, value: &str, allow_weak: bool) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{name} must be set and non-empty"));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{name} must not contain whitespace or control characters"));
+    }
+    if !allow_weak {
+        if value.chars().count() < MIN_TOKEN_LEN {
+            return Err(format!(
+                "{name} must be at least {MIN_TOKEN_LEN} characters (set ALLOW_WEAK_TOKENS=1 only for local dev)"
+            ));
+        }
+        if is_placeholder_token(value) {
+            return Err(format!(
+                "{name} appears to be a default placeholder value"
+            ));
+        }
+        let distinct: HashSet<char> = value.chars().collect();
+        if distinct.len() < MIN_TOKEN_DISTINCT_CHARS {
+            return Err(format!("{name} has too little character diversity"));
+        }
+    }
+    Ok(())
+}
+
+fn is_placeholder_token(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "changeme"
+            | "change-me"
+            | "change_me"
+            | "replace-me"
+            | "replace_me"
+            | "secret"
+            | "token"
+            | "password"
+            | "example"
+            | "placeholder"
+            | "todo"
+    ) || lower.starts_with("change-me-")
+        || lower.starts_with("change_me_")
+        || lower.starts_with("replace-me-")
+        || lower.starts_with("replace_me_")
+        || lower.starts_with("your-")
+        || lower.starts_with("your_")
+}
+
+fn validate_public_base_url(raw: &str) -> Result<(), String> {
+    let url = Url::parse(raw)
+        .map_err(|e| format!("PUBLIC_BASE_URL is not a valid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("PUBLIC_BASE_URL must use http:// or https://".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("PUBLIC_BASE_URL must not contain embedded credentials".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("PUBLIC_BASE_URL must not contain a query string or fragment".to_string());
+    }
+    if !url.origin().is_tuple() {
+        return Err("PUBLIC_BASE_URL must include a valid host".to_string());
+    }
+    Ok(())
+}
+
+fn parse_origin(raw: &str) -> Result<String, String> {
+    let url = Url::parse(raw).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("scheme must be http or https".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not contain credentials".to_string());
+    }
+    if (!url.path().is_empty() && url.path() != "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("must contain only scheme, host, and optional port".to_string());
+    }
+    let origin = url.origin();
+    if !origin.is_tuple() {
+        return Err("must include a valid host".to_string());
+    }
+    Ok(origin.ascii_serialization())
 }
