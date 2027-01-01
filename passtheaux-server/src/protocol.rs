@@ -10,6 +10,7 @@ const MAX_ACTION_CHARS: usize = 64;
 const MAX_ERROR_CHARS: usize = 200;
 const MAX_COVER_URL_LEN: usize = 512;
 const MAX_DURATION_MS: u64 = 6 * 60 * 60 * 1000;
+const MAX_REORDER_ITEMS: usize = 500;
 
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
     raw.trim()
@@ -102,11 +103,46 @@ where
     Ok(u64::deserialize(deserializer)?.min(MAX_DURATION_MS))
 }
 
+fn deserialize_volume<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(u8::deserialize(deserializer)?.min(100))
+}
+
+fn deserialize_opt_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u8>::deserialize(deserializer)?.map(|volume| volume.min(100)))
+}
+
+fn deserialize_reorder_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let ids = Vec::<String>::deserialize(deserializer)?;
+    if ids.len() > MAX_REORDER_ITEMS {
+        return Err(serde::de::Error::custom(format!(
+            "orderedQueueItemIds must contain at most {MAX_REORDER_ITEMS} items"
+        )));
+    }
+
+    Ok(ids
+        .into_iter()
+        .map(|id| sanitize_text(&id, MAX_ID_CHARS))
+        .filter(|id| !id.is_empty())
+        .collect())
+}
+
 fn deserialize_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(sanitize_text(&String::deserialize(deserializer)?, MAX_ID_CHARS))
+    Ok(sanitize_text(
+        &String::deserialize(deserializer)?,
+        MAX_ID_CHARS,
+    ))
 }
 
 fn deserialize_opt_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -182,6 +218,27 @@ pub struct NowPlaying {
     pub seek_revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerState {
+    #[serde(default, deserialize_with = "deserialize_opt_volume")]
+    pub volume: Option<u8>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    #[serde(default)]
+    pub repeat_mode: Option<RepeatMode>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomState {
@@ -192,6 +249,8 @@ pub struct RoomState {
     pub guest_count: u32,
     pub now_playing: Option<NowPlaying>,
     pub queue: Vec<Track>,
+    #[serde(default)]
+    pub player_state: Option<PlayerState>,
 }
 
 /// Server -> Host / Bridge / Guest WebSocket messages
@@ -220,18 +279,42 @@ pub enum ServerMessage {
     },
     CmdSkip,
     CmdTogglePlay,
-    #[allow(dead_code)]
     CmdPause,
-    #[allow(dead_code)]
     CmdPlay,
+    CmdPrevious,
+    CmdSeek {
+        #[serde(rename = "positionMs")]
+        position_ms: u64,
+    },
+    CmdSetVolume {
+        volume: u8,
+    },
+    CmdToggleMute,
+    CmdSetShuffle {
+        enabled: bool,
+    },
+    CmdSetRepeatMode {
+        mode: RepeatMode,
+    },
+    CmdPlayNow {
+        #[serde(rename = "trackId")]
+        track_id: String,
+        #[serde(rename = "queueItemId")]
+        queue_item_id: Option<String>,
+    },
+    CmdQueueReorder {
+        #[serde(rename = "orderedTrackIds")]
+        ordered_track_ids: Vec<String>,
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     CmdRequestSync,
 }
 
 impl ServerMessage {
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"type":"error","message":"serialization failed"}"#.to_string()
-        })
+        serde_json::to_string(self)
+            .unwrap_or_else(|_| r#"{"type":"error","message":"serialization failed"}"#.to_string())
     }
 }
 
@@ -251,7 +334,36 @@ pub enum HostCommand {
     },
     ClearQueue,
     Skip,
+    Pause,
+    Play,
     TogglePlay,
+    Previous,
+    Seek {
+        #[serde(rename = "positionMs", deserialize_with = "deserialize_clamped_ms")]
+        position_ms: u64,
+    },
+    SetVolume {
+        #[serde(deserialize_with = "deserialize_volume")]
+        volume: u8,
+    },
+    ToggleMute,
+    SetShuffle {
+        enabled: bool,
+    },
+    SetRepeatMode {
+        mode: RepeatMode,
+    },
+    PlayNow {
+        #[serde(rename = "queueItemId", deserialize_with = "deserialize_id")]
+        queue_item_id: String,
+    },
+    ReorderQueue {
+        #[serde(
+            rename = "orderedQueueItemIds",
+            deserialize_with = "deserialize_reorder_ids"
+        )]
+        ordered_queue_item_ids: Vec<String>,
+    },
     RequestSync,
     Ping,
 }
@@ -272,6 +384,10 @@ pub enum BridgeEvent {
         )]
         now_playing: Option<NowPlaying>,
     },
+    PlayerState {
+        #[serde(rename = "playerState")]
+        player_state: PlayerState,
+    },
     PlaybackState {
         #[serde(rename = "isPlaying")]
         is_playing: bool,
@@ -291,6 +407,8 @@ pub enum BridgeEvent {
             deserialize_with = "deserialize_opt_id"
         )]
         queue_item_id: Option<String>,
+        #[serde(default, rename = "requestId", deserialize_with = "deserialize_opt_id")]
+        request_id: Option<String>,
         ok: bool,
         #[serde(default, deserialize_with = "deserialize_opt_error")]
         error: Option<String>,
@@ -317,7 +435,7 @@ pub enum GuestMessage {
 
 #[cfg(test)]
 mod tests {
-    use super::BridgeEvent;
+    use super::{BridgeEvent, HostCommand, PlayerState, RepeatMode, MAX_REORDER_ITEMS};
 
     #[test]
     fn playback_state_defaults_seek_marker_for_older_bridges() {
@@ -343,5 +461,88 @@ mod tests {
             event,
             BridgeEvent::PlaybackState { is_seek: true, .. }
         ));
+    }
+
+    #[test]
+    fn player_state_deserializes_and_clamps_volume() {
+        let event: BridgeEvent = serde_json::from_str(
+            r#"{"type":"player_state","playerState":{"volume":120,"muted":false,"shuffle":true,"repeatMode":"all"}}"#,
+        )
+        .expect("player state should deserialize");
+
+        assert!(matches!(
+            event,
+            BridgeEvent::PlayerState {
+                player_state: PlayerState {
+                    volume: Some(100),
+                    muted: Some(false),
+                    shuffle: Some(true),
+                    repeat_mode: Some(RepeatMode::All),
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn ack_deserializes_with_or_without_request_id() {
+        let with_request_id: BridgeEvent = serde_json::from_str(
+            r#"{"type":"ack","action":"cmd_queue_reorder","requestId":"req-1","ok":true}"#,
+        )
+        .expect("ack with requestId should deserialize");
+        let without_request_id: BridgeEvent =
+            serde_json::from_str(r#"{"type":"ack","action":"cmd_skip","ok":true}"#)
+                .expect("legacy ack should deserialize");
+
+        assert!(matches!(
+            with_request_id,
+            BridgeEvent::Ack {
+                request_id: Some(ref id),
+                ..
+            } if id == "req-1"
+        ));
+        assert!(matches!(
+            without_request_id,
+            BridgeEvent::Ack {
+                request_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn host_seek_and_volume_are_clamped() {
+        let seek: HostCommand = serde_json::from_str(r#"{"type":"seek","positionMs":30000000}"#)
+            .expect("seek should deserialize");
+        let volume: HostCommand = serde_json::from_str(r#"{"type":"set_volume","volume":250}"#)
+            .expect("volume should deserialize");
+
+        assert!(matches!(
+            seek,
+            HostCommand::Seek {
+                position_ms: 21_600_000
+            }
+        ));
+        assert!(matches!(volume, HostCommand::SetVolume { volume: 100 }));
+    }
+
+    #[test]
+    fn host_reorder_rejects_too_many_items() {
+        let ids = vec!["x"; MAX_REORDER_ITEMS + 1];
+        let raw = serde_json::json!({
+            "type": "reorder_queue",
+            "orderedQueueItemIds": ids
+        })
+        .to_string();
+
+        assert!(serde_json::from_str::<HostCommand>(&raw).is_err());
+    }
+
+    #[test]
+    fn repeat_mode_uses_lowercase_wire_names() {
+        assert_eq!(
+            serde_json::from_str::<RepeatMode>(r#""one""#).unwrap(),
+            RepeatMode::One
+        );
+        assert_eq!(serde_json::to_string(&RepeatMode::Off).unwrap(), r#""off""#);
     }
 }

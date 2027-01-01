@@ -10,6 +10,7 @@ const MAX_ERROR_CHARS: usize = 200;
 const MAX_URL_LEN: usize = 512;
 const MAX_DURATION_MS: u64 = 6 * 60 * 60 * 1000;
 const MAX_QUEUE_ITEMS: usize = 500;
+const MAX_REORDER_ITEMS: usize = 500;
 
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
     raw.trim()
@@ -157,7 +158,10 @@ fn deserialize_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(sanitize_text(&String::deserialize(deserializer)?, MAX_ID_CHARS))
+    Ok(sanitize_text(
+        &String::deserialize(deserializer)?,
+        MAX_ID_CHARS,
+    ))
 }
 
 fn deserialize_opt_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -184,6 +188,35 @@ where
     D: Deserializer<'de>,
 {
     Ok(u64::deserialize(deserializer)?.min(MAX_DURATION_MS))
+}
+
+fn deserialize_volume<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(u8::deserialize(deserializer)?.min(100))
+}
+
+fn deserialize_opt_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u8>::deserialize(deserializer)?.map(|volume| volume.min(100)))
+}
+
+fn deserialize_reorder_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let ids = Vec::<String>::deserialize(deserializer)?;
+    if ids.len() > MAX_REORDER_ITEMS {
+        return Err(serde::de::Error::custom("orderedQueueItemIds is too large"));
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| sanitize_text(&id, MAX_ID_CHARS))
+        .filter(|id| !id.is_empty())
+        .collect())
 }
 
 fn deserialize_opt_now_playing<'de, D>(deserializer: D) -> Result<Option<NowPlaying>, D::Error>
@@ -247,6 +280,27 @@ pub struct NowPlaying {
     pub seek_revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerState {
+    #[serde(default, deserialize_with = "deserialize_opt_volume")]
+    pub volume: Option<u8>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    #[serde(default)]
+    pub repeat_mode: Option<RepeatMode>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomState {
@@ -264,6 +318,8 @@ pub struct RoomState {
     pub now_playing: Option<NowPlaying>,
     #[serde(default, deserialize_with = "deserialize_queue")]
     pub queue: Vec<Track>,
+    #[serde(default)]
+    pub player_state: Option<PlayerState>,
 }
 
 /// Messages sent from the Tauri TV host client to the Axum server.
@@ -282,7 +338,36 @@ pub enum HostCommand {
     },
     ClearQueue,
     Skip,
+    Pause,
+    Play,
     TogglePlay,
+    Previous,
+    Seek {
+        #[serde(rename = "positionMs", deserialize_with = "deserialize_clamped_ms")]
+        position_ms: u64,
+    },
+    SetVolume {
+        #[serde(deserialize_with = "deserialize_volume")]
+        volume: u8,
+    },
+    ToggleMute,
+    SetShuffle {
+        enabled: bool,
+    },
+    SetRepeatMode {
+        mode: RepeatMode,
+    },
+    PlayNow {
+        #[serde(rename = "queueItemId", deserialize_with = "deserialize_id")]
+        queue_item_id: String,
+    },
+    ReorderQueue {
+        #[serde(
+            rename = "orderedQueueItemIds",
+            deserialize_with = "deserialize_reorder_ids"
+        )]
+        ordered_queue_item_ids: Vec<String>,
+    },
     RequestSync,
 }
 

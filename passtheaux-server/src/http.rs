@@ -97,6 +97,7 @@ pub fn extract_client_ip(
 }
 
 fn forwarded_ip(headers: &HeaderMap, trusted_proxy_hops: usize) -> Option<IpAddr> {
+    let idx = trusted_proxy_hops.checked_sub(1)?;
     let mut chain = Vec::new();
     for value in headers.get_all("x-forwarded-for").iter() {
         let raw = value.to_str().ok()?;
@@ -104,7 +105,7 @@ fn forwarded_ip(headers: &HeaderMap, trusted_proxy_hops: usize) -> Option<IpAddr
             chain.push(part.trim().parse::<IpAddr>().ok()?);
         }
     }
-    chain.iter().rev().nth(trusted_proxy_hops).copied()
+    chain.iter().rev().nth(idx).copied()
 }
 
 fn header_single_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
@@ -452,10 +453,7 @@ pub async fn queue_add(
             );
         }
         if store.queue.iter().any(|t| t.track_id == track_id) {
-            return json_error(
-                StatusCode::CONFLICT,
-                "That track is already in the queue.",
-            );
+            return json_error(StatusCode::CONFLICT, "That track is already in the queue.");
         }
     }
 
@@ -521,10 +519,9 @@ pub async fn queue_add(
             StatusCode::TOO_MANY_REQUESTS,
             format!("The queue is full ({max} tracks max)."),
         ),
-        Err(EnqueueError::Duplicate) => json_error(
-            StatusCode::CONFLICT,
-            "That track is already in the queue.",
-        ),
+        Err(EnqueueError::Duplicate) => {
+            json_error(StatusCode::CONFLICT, "That track is already in the queue.")
+        }
         Err(EnqueueError::RateLimited(secs)) => json_rate_limited(
             secs,
             format!("Slow down a bit — wait {secs}s before adding another track."),
@@ -573,6 +570,16 @@ mod tests {
                 Some(TrustedProxyHeader::XForwardedFor),
                 1
             ),
+            "198.51.100.8".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(
+                &headers,
+                peer(),
+                true,
+                Some(TrustedProxyHeader::XForwardedFor),
+                2
+            ),
             "198.51.100.7".parse::<IpAddr>().unwrap()
         );
     }
@@ -603,7 +610,7 @@ mod tests {
                 peer(),
                 true,
                 Some(TrustedProxyHeader::XForwardedFor),
-                1
+                2
             ),
             peer().ip()
         );

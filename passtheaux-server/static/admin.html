@@ -1,0 +1,1338 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <title>PassTheAux — Admin Console</title>
+    <style>
+        :root {
+            --bg: #0f1115;
+            --surface: #181b22;
+            --surface-2: #222631;
+            --border: #2c313f;
+            --text: #f3f4f6;
+            --muted: #9aa3b2;
+            --accent: #38bdf8;
+            --accent-text: #06131c;
+            --ok: #34d399;
+            --warn: #fbbf24;
+            --err: #f87171;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        body {
+            min-height: 100vh;
+            padding: calc(16px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom));
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        .container {
+            max-width: 1040px;
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .brand h1 {
+            margin: 0;
+            font-size: 1.25rem;
+            letter-spacing: -0.02em;
+        }
+
+        .status-strip {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-top: 4px;
+            font-size: 0.78rem;
+            color: var(--muted);
+        }
+
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+        }
+
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--muted);
+        }
+
+        .dot.live { background: var(--ok); }
+        .dot.warn { background: var(--warn); }
+        .dot.err { background: var(--err); }
+
+        .login-wrap {
+            max-width: 390px;
+            width: 100%;
+            margin: 12vh auto 0;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 14px;
+        }
+
+        .span-2 {
+            grid-column: span 2;
+        }
+
+        @media (max-width: 820px) {
+            .grid {
+                grid-template-columns: 1fr;
+            }
+            .span-2 {
+                grid-column: span 1;
+            }
+        }
+
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .card-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            font-size: 0.74rem;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        .row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .nowrap {
+            flex-wrap: nowrap;
+        }
+
+        .grow {
+            flex: 1;
+            min-width: 0;
+        }
+
+        label.field {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            font-size: 0.82rem;
+            color: var(--muted);
+        }
+
+        input[type="text"],
+        input[type="password"],
+        input[type="number"] {
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            color: var(--text);
+            border-radius: 10px;
+            padding: 10px 12px;
+            font-size: 0.92rem;
+            outline: none;
+            width: 100%;
+            min-width: 0;
+        }
+
+        input[type="text"]:focus,
+        input[type="password"]:focus,
+        input[type="number"]:focus {
+            border-color: var(--accent);
+        }
+
+        input[type="range"] {
+            accent-color: var(--accent);
+            cursor: pointer;
+            width: 100%;
+        }
+
+        .btn {
+            border: 1px solid var(--border);
+            background: var(--surface-2);
+            color: var(--text);
+            font-weight: 600;
+            border-radius: 10px;
+            padding: 8px 13px;
+            font-size: 0.84rem;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+
+        .btn:hover:not(:disabled) {
+            filter: brightness(1.1);
+        }
+
+        .btn:disabled {
+            opacity: 0.42;
+            cursor: not-allowed;
+        }
+
+        .btn.primary {
+            background: var(--accent);
+            color: var(--accent-text);
+            border-color: transparent;
+        }
+
+        .btn.active {
+            background: rgba(56, 189, 248, 0.2);
+            border-color: var(--accent);
+            color: #e0f2fe;
+        }
+
+        .btn.warn {
+            background: rgba(251, 191, 36, 0.16);
+            border-color: rgba(251, 191, 36, 0.45);
+            color: #fef3c7;
+        }
+
+        .btn.danger {
+            background: rgba(248, 113, 113, 0.14);
+            border-color: rgba(248, 113, 113, 0.4);
+            color: #fecaca;
+        }
+
+        .btn.sm {
+            padding: 5px 9px;
+            font-size: 0.78rem;
+            border-radius: 8px;
+        }
+
+        .room-code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 1.6rem;
+            font-weight: 800;
+            letter-spacing: 0.12em;
+        }
+
+        .muted {
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+
+        .err-text {
+            color: var(--err);
+            font-size: 0.84rem;
+        }
+
+        .np-row {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+        }
+
+        .cover {
+            width: 68px;
+            height: 68px;
+            border-radius: 10px;
+            object-fit: cover;
+            flex-shrink: 0;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            display: grid;
+            place-items: center;
+            color: var(--muted);
+            font-size: 1.5rem;
+        }
+
+        .cover.sm {
+            width: 42px;
+            height: 42px;
+            border-radius: 8px;
+            font-size: 1rem;
+        }
+
+        .meta {
+            min-width: 0;
+            flex: 1;
+        }
+
+        .title {
+            font-weight: 600;
+            font-size: 0.96rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .sub {
+            font-size: 0.8rem;
+            color: var(--muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            margin-top: 2px;
+        }
+
+        .time-row {
+            display: grid;
+            grid-template-columns: 44px 1fr 44px;
+            align-items: center;
+            gap: 10px;
+            font-size: 0.76rem;
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
+        }
+
+        .vol-row {
+            display: grid;
+            grid-template-columns: auto 1fr 40px;
+            align-items: center;
+            gap: 10px;
+            font-size: 0.8rem;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            max-height: 360px;
+            overflow-y: auto;
+        }
+
+        .item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 8px 10px;
+            border-radius: 10px;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+        }
+
+        .empty {
+            color: var(--muted);
+            font-size: 0.84rem;
+            text-align: center;
+            padding: 16px 8px;
+        }
+
+        .chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+        }
+
+        .chip button {
+            border: none;
+            background: none;
+            color: var(--err);
+            font-weight: 700;
+            cursor: pointer;
+            padding: 0;
+        }
+
+        .toast {
+            position: fixed;
+            left: 50%;
+            bottom: calc(18px + env(safe-area-inset-bottom));
+            transform: translateX(-50%);
+            background: #232836;
+            color: var(--text);
+            border: 1px solid var(--border);
+            padding: 10px 16px;
+            border-radius: 999px;
+            font-size: 0.84rem;
+            box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.2s ease;
+            max-width: calc(100vw - 28px);
+            text-align: center;
+            z-index: 30;
+        }
+
+        .toast.show { opacity: 1; }
+        .toast.err { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
+    </style>
+</head>
+<body>
+    <div id="loginView" class="login-wrap hidden">
+        <form id="loginForm" class="card">
+            <div class="card-head">
+                <span>PassTheAux Admin</span>
+            </div>
+            <label class="field">
+                <span>Username</span>
+                <input id="loginUser" type="text" autocomplete="username" required />
+            </label>
+            <label class="field">
+                <span>Password</span>
+                <input id="loginPass" type="password" autocomplete="current-password" required />
+            </label>
+            <div id="loginError" class="err-text"></div>
+            <button id="loginBtn" type="submit" class="btn primary">Sign in</button>
+        </form>
+    </div>
+
+    <div id="appView" class="container hidden">
+        <header>
+            <div class="brand">
+                <h1>PassTheAux Admin</h1>
+                <div class="status-strip">
+                    <span class="pill"><span id="wsDot" class="dot"></span><span id="wsLabel">Connecting</span></span>
+                    <span class="pill"><span id="bridgeDot" class="dot"></span><span id="bridgeLabel">Bridge unknown</span></span>
+                    <span class="pill"><span id="hostCountLabel">0 hosts</span></span>
+                    <span class="pill"><span id="guestCountLabel">0 guests</span></span>
+                </div>
+            </div>
+            <div class="row">
+                <button id="syncBtn" type="button" class="btn">Sync</button>
+                <button id="logoutBtn" type="button" class="btn danger">Sign out</button>
+            </div>
+        </header>
+
+        <div class="grid">
+            <section class="card">
+                <div class="card-head">
+                    <span>Player Controls</span>
+                    <span id="playerStatusText">Idle</span>
+                </div>
+                <div id="nowPlayingBox" class="np-row"></div>
+                <div class="time-row">
+                    <span id="seekCur">0:00</span>
+                    <input id="seekSlider" type="range" min="0" max="1000" value="0" disabled />
+                    <span id="seekDur">0:00</span>
+                </div>
+                <div class="row">
+                    <button id="prevBtn" type="button" class="btn">Prev</button>
+                    <button id="playPauseBtn" type="button" class="btn primary">Play</button>
+                    <button id="skipBtn" type="button" class="btn">Skip</button>
+                    <button id="shuffleBtn" type="button" class="btn">Shuffle: Off</button>
+                    <button id="repeatBtn" type="button" class="btn">Repeat: Off</button>
+                </div>
+                <div class="vol-row">
+                    <button id="muteBtn" type="button" class="btn sm">Mute</button>
+                    <input id="volumeSlider" type="range" min="0" max="100" value="100" />
+                    <span id="volumeLabel">--%</span>
+                </div>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <span>Room & Limits</span>
+                    <span id="roomStateLabel">No active room</span>
+                </div>
+                <div class="row" style="justify-content: space-between;">
+                    <div>
+                        <div id="roomCodeText" class="room-code">------</div>
+                        <div id="joinUrlText" class="muted"></div>
+                    </div>
+                    <div class="row">
+                        <button id="copyUrlBtn" type="button" class="btn sm hidden">Copy link</button>
+                        <button id="roomToggleBtn" type="button" class="btn primary">Start room</button>
+                    </div>
+                </div>
+                <div class="row">
+                    <button id="lockBtn" type="button" class="btn" disabled>Lock queue</button>
+                    <button id="regenBtn" type="button" class="btn" disabled>New code</button>
+                </div>
+                <form id="limitsForm" class="row nowrap">
+                    <label class="field grow">
+                        <span>Max queue</span>
+                        <input id="maxQueueInput" type="number" min="1" max="500" />
+                    </label>
+                    <label class="field grow">
+                        <span>Cooldown (s)</span>
+                        <input id="cooldownInput" type="number" min="0" max="300" />
+                    </label>
+                    <button type="submit" class="btn" style="align-self: flex-end;">Apply</button>
+                </form>
+            </section>
+
+            <section class="card span-2">
+                <div class="card-head">
+                    <span>Search / Play / Queue (Bypasses lock & cooldown)</span>
+                </div>
+                <form id="searchForm" class="row nowrap">
+                    <input id="searchInput" type="text" maxlength="180" placeholder="Search Tidal or paste track URL / numeric ID" />
+                    <button type="submit" class="btn primary">Search</button>
+                </form>
+                <div id="searchHint" class="muted"></div>
+                <div id="searchResults" class="list hidden"></div>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <span id="queueHeader">Queue (0)</span>
+                    <button id="clearQueueBtn" type="button" class="btn sm danger">Clear queue</button>
+                </div>
+                <div id="queueList" class="list"></div>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <span id="guestsHeader">Connected Guests (0)</span>
+                </div>
+                <div id="guestList" class="list"></div>
+                <div class="card-head" style="margin-top: 6px;">
+                    <span>Banned IPs & Clients</span>
+                </div>
+                <div id="banList" class="row"></div>
+            </section>
+        </div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+
+    <script>
+        (function () {
+            "use strict";
+
+            const CSRF_HEADERS = { "X-Requested-With": "PassTheAux-Admin" };
+            const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+            const MAX_COVER_URL_LEN = 512;
+
+            let socket = null;
+            let pingTimer = null;
+            let reconnectTimer = null;
+            let reconnectDelay = 1000;
+            let stopWs = false;
+            let toastTimer = null;
+            let currentAdminState = null;
+            let seekDragging = false;
+            let volumeDragging = false;
+            let volumeTimer = null;
+            let searchSeq = 0;
+
+            const loginView = document.getElementById("loginView");
+            const appView = document.getElementById("appView");
+            const loginForm = document.getElementById("loginForm");
+            const loginUser = document.getElementById("loginUser");
+            const loginPass = document.getElementById("loginPass");
+            const loginError = document.getElementById("loginError");
+            const loginBtn = document.getElementById("loginBtn");
+
+            const wsDot = document.getElementById("wsDot");
+            const wsLabel = document.getElementById("wsLabel");
+            const bridgeDot = document.getElementById("bridgeDot");
+            const bridgeLabel = document.getElementById("bridgeLabel");
+            const hostCountLabel = document.getElementById("hostCountLabel");
+            const guestCountLabel = document.getElementById("guestCountLabel");
+            const syncBtn = document.getElementById("syncBtn");
+            const logoutBtn = document.getElementById("logoutBtn");
+
+            const playerStatusText = document.getElementById("playerStatusText");
+            const nowPlayingBox = document.getElementById("nowPlayingBox");
+            const seekCur = document.getElementById("seekCur");
+            const seekDur = document.getElementById("seekDur");
+            const seekSlider = document.getElementById("seekSlider");
+            const prevBtn = document.getElementById("prevBtn");
+            const playPauseBtn = document.getElementById("playPauseBtn");
+            const skipBtn = document.getElementById("skipBtn");
+            const shuffleBtn = document.getElementById("shuffleBtn");
+            const repeatBtn = document.getElementById("repeatBtn");
+            const muteBtn = document.getElementById("muteBtn");
+            const volumeSlider = document.getElementById("volumeSlider");
+            const volumeLabel = document.getElementById("volumeLabel");
+
+            const roomStateLabel = document.getElementById("roomStateLabel");
+            const roomCodeText = document.getElementById("roomCodeText");
+            const joinUrlText = document.getElementById("joinUrlText");
+            const copyUrlBtn = document.getElementById("copyUrlBtn");
+            const roomToggleBtn = document.getElementById("roomToggleBtn");
+            const lockBtn = document.getElementById("lockBtn");
+            const regenBtn = document.getElementById("regenBtn");
+            const limitsForm = document.getElementById("limitsForm");
+            const maxQueueInput = document.getElementById("maxQueueInput");
+            const cooldownInput = document.getElementById("cooldownInput");
+
+            const searchForm = document.getElementById("searchForm");
+            const searchInput = document.getElementById("searchInput");
+            const searchHint = document.getElementById("searchHint");
+            const searchResults = document.getElementById("searchResults");
+
+            const queueHeader = document.getElementById("queueHeader");
+            const clearQueueBtn = document.getElementById("clearQueueBtn");
+            const queueList = document.getElementById("queueList");
+            const guestsHeader = document.getElementById("guestsHeader");
+            const guestList = document.getElementById("guestList");
+            const banList = document.getElementById("banList");
+            const toastEl = document.getElementById("toast");
+
+            function sanitizeText(raw, maxLen) {
+                if (typeof raw !== "string") return "";
+                return raw.replace(CONTROL_CHARS_RE, "").trim().slice(0, maxLen).trim();
+            }
+
+            function safeCoverUrl(url) {
+                if (typeof url !== "string") return null;
+                const trimmed = url.trim();
+                if (!trimmed || trimmed.length > MAX_COVER_URL_LEN) return null;
+                try {
+                    const parsed = new URL(trimmed);
+                    if (
+                        parsed.protocol !== "https:" ||
+                        parsed.username ||
+                        parsed.password ||
+                        parsed.port
+                    ) {
+                        return null;
+                    }
+                    const host = parsed.hostname.toLowerCase();
+                    if (host === "resources.tidal.com" || host.endsWith(".tidal.com")) {
+                        return parsed.toString();
+                    }
+                } catch {
+                    return null;
+                }
+                return null;
+            }
+
+            function formatMs(ms) {
+                if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0:00";
+                const sec = Math.floor(ms / 1000);
+                return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+            }
+
+            function makeCover(url, small) {
+                const safe = safeCoverUrl(url);
+                if (!safe) {
+                    const ph = document.createElement("div");
+                    ph.className = small ? "cover sm" : "cover";
+                    ph.textContent = "♪";
+                    return ph;
+                }
+                const img = document.createElement("img");
+                img.className = small ? "cover sm" : "cover";
+                img.src = safe;
+                img.alt = "";
+                img.referrerPolicy = "no-referrer";
+                img.addEventListener("error", () => {
+                    const ph = document.createElement("div");
+                    ph.className = small ? "cover sm" : "cover";
+                    ph.textContent = "♪";
+                    img.replaceWith(ph);
+                }, { once: true });
+                return img;
+            }
+
+            function showToast(msg, isError) {
+                clearTimeout(toastTimer);
+                toastEl.textContent = sanitizeText(msg, 200);
+                toastEl.classList.toggle("err", Boolean(isError));
+                toastEl.classList.add("show");
+                toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2800);
+            }
+
+            async function readJsonSafe(res) {
+                const ct = (res.headers.get("content-type") || "").toLowerCase();
+                if (!ct.includes("application/json")) return null;
+                try {
+                    return await res.json();
+                } catch {
+                    return null;
+                }
+            }
+
+            function sendCmd(payload) {
+                if (!socket || socket.readyState !== WebSocket.OPEN) {
+                    showToast("Not connected to server.", true);
+                    return false;
+                }
+                socket.send(JSON.stringify(payload));
+                return true;
+            }
+
+            function showLogin(msg) {
+                stopWs = true;
+                clearTimeout(reconnectTimer);
+                clearInterval(pingTimer);
+                if (socket) {
+                    const old = socket;
+                    socket = null;
+                    old.close();
+                }
+                currentAdminState = null;
+                appView.classList.add("hidden");
+                loginView.classList.remove("hidden");
+                loginError.textContent = msg || "";
+                loginPass.value = "";
+            }
+
+            function showApp() {
+                loginView.classList.add("hidden");
+                appView.classList.remove("hidden");
+                loginError.textContent = "";
+                stopWs = false;
+                connectWs();
+            }
+
+            function connectWs() {
+                if (stopWs) return;
+                clearTimeout(reconnectTimer);
+                clearInterval(pingTimer);
+                if (socket) {
+                    const old = socket;
+                    socket = null;
+                    old.close();
+                }
+
+                wsDot.className = "dot warn";
+                wsLabel.textContent = "Connecting";
+                const proto = location.protocol === "https:" ? "wss:" : "ws:";
+                const ws = new WebSocket(proto + "//" + location.host + "/ws?role=admin");
+                socket = ws;
+
+                ws.onopen = () => {
+                    if (socket !== ws) return;
+                    reconnectDelay = 1000;
+                    wsDot.className = "dot live";
+                    wsLabel.textContent = "Connected";
+                    pingTimer = setInterval(() => {
+                        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+                            ws.send(JSON.stringify({ type: "ping" }));
+                        }
+                    }, 30000);
+                };
+
+                ws.onmessage = (ev) => {
+                    if (socket !== ws || typeof ev.data !== "string") return;
+                    let msg;
+                    try {
+                        msg = JSON.parse(ev.data);
+                    } catch {
+                        return;
+                    }
+                    if (!msg || typeof msg !== "object") return;
+                    if (msg.type === "admin_sync" && msg.state) {
+                        renderAdminState(msg.state);
+                    } else if (msg.type === "error" && typeof msg.message === "string") {
+                        showToast(msg.message, true);
+                        if (msg.message.includes("Session expired") || msg.message.includes("Signed out")) {
+                            showLogin(msg.message);
+                        }
+                    }
+                };
+
+                ws.onclose = async () => {
+                    if (socket !== ws) return;
+                    socket = null;
+                    clearInterval(pingTimer);
+                    if (stopWs) return;
+
+                    wsDot.className = "dot err";
+                    wsLabel.textContent = "Reconnecting";
+
+                    try {
+                        const check = await fetch("/api/admin/session", { credentials: "same-origin" });
+                        if (check.status === 401 || check.status === 404) {
+                            showLogin("Session expired. Sign in again.");
+                            return;
+                        }
+                    } catch {
+                        // Retry WS with backoff when server is temporarily unreachable.
+                    }
+
+                    const jitter = Math.floor(Math.random() * 400);
+                    reconnectTimer = setTimeout(connectWs, reconnectDelay + jitter);
+                    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+                };
+            }
+
+            function renderAdminState(adminState) {
+                const room = adminState.room || {};
+                const prevNp = currentAdminState && currentAdminState.room && currentAdminState.room.nowPlaying;
+                const incomingNp = room.nowPlaying || null;
+                const changed =
+                    !prevNp ||
+                    !incomingNp ||
+                    prevNp.track.trackId !== incomingNp.track.trackId ||
+                    prevNp.progressMs !== incomingNp.progressMs ||
+                    prevNp.isPlaying !== incomingNp.isPlaying;
+                const normalizedNp = incomingNp
+                    ? { ...incomingNp, updatedAtMs: changed ? Date.now() : prevNp.updatedAtMs }
+                    : null;
+
+                currentAdminState = {
+                    ...adminState,
+                    room: { ...room, nowPlaying: normalizedNp }
+                };
+
+                const bridgeOnline = Boolean(room.bridgeConnected);
+                bridgeDot.className = bridgeOnline ? "dot live" : "dot err";
+                bridgeLabel.textContent = bridgeOnline ? "Bridge online" : "Bridge offline";
+                hostCountLabel.textContent = adminState.hostCount + (adminState.hostCount === 1 ? " host" : " hosts");
+                guestCountLabel.textContent = (room.guestCount || 0) + (room.guestCount === 1 ? " guest" : " guests");
+
+                // Room card
+                const hasRoom = Boolean(room.roomCode);
+                roomStateLabel.textContent = hasRoom ? (room.locked ? "Locked" : "Open") : "Inactive";
+                roomCodeText.textContent = hasRoom ? room.roomCode : "------";
+                joinUrlText.textContent = hasRoom && room.joinUrl ? room.joinUrl : "";
+                copyUrlBtn.classList.toggle("hidden", !(hasRoom && room.joinUrl));
+                roomToggleBtn.textContent = hasRoom ? "End room" : "Start room";
+                roomToggleBtn.className = hasRoom ? "btn danger" : "btn primary";
+                lockBtn.disabled = !hasRoom;
+                lockBtn.textContent = room.locked ? "Unlock queue" : "Lock queue";
+                lockBtn.classList.toggle("warn", Boolean(room.locked));
+                regenBtn.disabled = !hasRoom;
+
+                if (adminState.settings) {
+                    if (document.activeElement !== maxQueueInput) {
+                        maxQueueInput.value = String(adminState.settings.maxQueueLen);
+                    }
+                    if (document.activeElement !== cooldownInput) {
+                        cooldownInput.value = String(adminState.settings.addCooldownSecs);
+                    }
+                }
+
+                // Player controls
+                const ps = room.playerState || {};
+                const canControl = bridgeOnline;
+                prevBtn.disabled = !canControl;
+                playPauseBtn.disabled = !canControl;
+                skipBtn.disabled = !canControl;
+                shuffleBtn.disabled = !canControl;
+                repeatBtn.disabled = !canControl;
+                muteBtn.disabled = !canControl;
+                volumeSlider.disabled = !canControl;
+
+                playPauseBtn.textContent = normalizedNp && normalizedNp.isPlaying ? "Pause" : "Play";
+                playerStatusText.textContent = !bridgeOnline
+                    ? "Offline"
+                    : normalizedNp
+                        ? (normalizedNp.isPlaying ? "Playing" : "Paused")
+                        : "Idle";
+
+                const shuffleOn = ps.shuffle === true;
+                shuffleBtn.textContent = "Shuffle: " + (shuffleOn ? "On" : "Off");
+                shuffleBtn.classList.toggle("active", shuffleOn);
+
+                const repeatMode = ps.repeatMode || "off";
+                const repeatLabel = repeatMode === "all" ? "All" : repeatMode === "one" ? "One" : "Off";
+                repeatBtn.textContent = "Repeat: " + repeatLabel;
+                repeatBtn.classList.toggle("active", repeatMode !== "off");
+
+                const muted = ps.muted === true;
+                muteBtn.textContent = muted ? "Unmute" : "Mute";
+                muteBtn.classList.toggle("warn", muted);
+
+                if (!volumeDragging && typeof ps.volume === "number") {
+                    volumeSlider.value = String(ps.volume);
+                    volumeLabel.textContent = ps.volume + "%";
+                } else if (ps.volume === null || ps.volume === undefined) {
+                    if (!volumeDragging) volumeLabel.textContent = "--%";
+                }
+
+                renderNowPlaying(normalizedNp, canControl);
+                renderQueue(room.queue || [], canControl);
+                renderGuests(adminState.guests || []);
+                renderBans(adminState.bannedIps || [], adminState.bannedClients || []);
+            }
+
+            function renderNowPlaying(np, canControl) {
+                if (!np || !np.track) {
+                    const empty = document.createElement("div");
+                    empty.className = "empty";
+                    empty.textContent = "Nothing playing right now.";
+                    nowPlayingBox.replaceChildren(empty);
+                    seekSlider.disabled = true;
+                    seekSlider.value = "0";
+                    seekCur.textContent = "0:00";
+                    seekDur.textContent = "0:00";
+                    return;
+                }
+
+                const meta = document.createElement("div");
+                meta.className = "meta";
+                const title = document.createElement("div");
+                title.className = "title";
+                title.textContent = sanitizeText(np.track.title, 120) || "Unknown Title";
+                const sub = document.createElement("div");
+                sub.className = "sub";
+                sub.textContent = [
+                    sanitizeText(np.track.artist, 120),
+                    sanitizeText(np.track.album, 120)
+                ].filter(Boolean).join(" · ");
+                meta.appendChild(title);
+                meta.appendChild(sub);
+
+                nowPlayingBox.replaceChildren(makeCover(np.track.coverUrl, false), meta);
+
+                const dur = np.track.durationMs || 0;
+                seekDur.textContent = formatMs(dur);
+                seekSlider.disabled = !canControl || dur <= 0;
+                seekSlider.max = String(Math.max(1, dur));
+                tickProgress();
+            }
+
+            function tickProgress() {
+                const np = currentAdminState && currentAdminState.room && currentAdminState.room.nowPlaying;
+                if (!np || !np.track || seekDragging) return;
+                const dur = np.track.durationMs || 0;
+                if (dur <= 0) return;
+
+                let elapsed = np.progressMs || 0;
+                if (np.isPlaying && typeof np.updatedAtMs === "number") {
+                    elapsed += Math.max(0, Date.now() - np.updatedAtMs);
+                }
+                elapsed = Math.min(Math.max(0, Math.round(elapsed)), dur);
+                seekSlider.value = String(elapsed);
+                seekCur.textContent = formatMs(elapsed);
+            }
+
+            function moveQueueItem(index, delta) {
+                const queue = (currentAdminState && currentAdminState.room && currentAdminState.room.queue) || [];
+                const target = index + delta;
+                if (target < 0 || target >= queue.length) return;
+                const ids = queue.map((t) => t.queueItemId).filter(Boolean);
+                if (ids.length !== queue.length) return;
+                const tmp = ids[index];
+                ids[index] = ids[target];
+                ids[target] = tmp;
+                sendCmd({ type: "reorder_queue", queueItemIds: ids });
+            }
+
+            function renderQueue(queue, canControl) {
+                queueHeader.textContent = "Queue (" + queue.length + ")";
+                clearQueueBtn.disabled = queue.length === 0 || !canControl;
+
+                if (!queue.length) {
+                    const empty = document.createElement("div");
+                    empty.className = "empty";
+                    empty.textContent = "Queue is empty.";
+                    queueList.replaceChildren(empty);
+                    return;
+                }
+
+                const rows = queue.map((track, idx) => {
+                    const row = document.createElement("div");
+                    row.className = "item";
+                    row.appendChild(makeCover(track.coverUrl, true));
+
+                    const meta = document.createElement("div");
+                    meta.className = "meta";
+                    const title = document.createElement("div");
+                    title.className = "title";
+                    title.textContent = sanitizeText(track.title, 120);
+                    const sub = document.createElement("div");
+                    sub.className = "sub";
+                    sub.textContent = [
+                        sanitizeText(track.artist, 120),
+                        track.addedBy ? "by " + sanitizeText(track.addedBy, 32) : "",
+                        track.durationMs > 0 ? formatMs(track.durationMs) : ""
+                    ].filter(Boolean).join(" · ");
+                    meta.appendChild(title);
+                    meta.appendChild(sub);
+                    row.appendChild(meta);
+
+                    const controls = document.createElement("div");
+                    controls.className = "row";
+
+                    const up = document.createElement("button");
+                    up.type = "button";
+                    up.className = "btn sm";
+                    up.textContent = "↑";
+                    up.disabled = !canControl || idx === 0 || !track.queueItemId;
+                    up.addEventListener("click", () => moveQueueItem(idx, -1));
+
+                    const down = document.createElement("button");
+                    down.type = "button";
+                    down.className = "btn sm";
+                    down.textContent = "↓";
+                    down.disabled = !canControl || idx === queue.length - 1 || !track.queueItemId;
+                    down.addEventListener("click", () => moveQueueItem(idx, 1));
+
+                    const playNow = document.createElement("button");
+                    playNow.type = "button";
+                    playNow.className = "btn sm primary";
+                    playNow.textContent = "Play";
+                    playNow.disabled = !canControl;
+                    playNow.addEventListener("click", () => sendCmd({ type: "play_track", trackId: track.trackId }));
+
+                    const del = document.createElement("button");
+                    del.type = "button";
+                    del.className = "btn sm danger";
+                    del.textContent = "×";
+                    del.disabled = !canControl || !track.queueItemId;
+                    del.addEventListener("click", () => sendCmd({ type: "remove_track", queueItemId: track.queueItemId }));
+
+                    controls.append(up, down, playNow, del);
+                    row.appendChild(controls);
+                    return row;
+                });
+
+                queueList.replaceChildren(...rows);
+            }
+
+            function renderGuests(guests) {
+                guestsHeader.textContent = "Connected Guests (" + guests.length + ")";
+                if (!guests.length) {
+                    const empty = document.createElement("div");
+                    empty.className = "empty";
+                    empty.textContent = "No guests connected.";
+                    guestList.replaceChildren(empty);
+                    return;
+                }
+
+                const rows = guests.map((g) => {
+                    const row = document.createElement("div");
+                    row.className = "item";
+
+                    const meta = document.createElement("div");
+                    meta.className = "meta";
+                    const title = document.createElement("div");
+                    title.className = "title";
+                    title.textContent = sanitizeText(g.name, 32) || "Guest";
+                    const sub = document.createElement("div");
+                    sub.className = "sub";
+                    sub.textContent = [
+                        g.ip || "unknown IP",
+                        g.clientId ? g.clientId.slice(0, 14) : ""
+                    ].filter(Boolean).join(" · ");
+                    meta.appendChild(title);
+                    meta.appendChild(sub);
+
+                    const kick = document.createElement("button");
+                    kick.type = "button";
+                    kick.className = "btn sm";
+                    kick.textContent = "Kick";
+                    kick.addEventListener("click", () => sendCmd({ type: "kick_guest", connId: g.connId }));
+
+                    const ban = document.createElement("button");
+                    ban.type = "button";
+                    ban.className = "btn sm danger";
+                    ban.textContent = "Ban";
+                    ban.title = "Disconnect and block IP + client ID";
+                    ban.addEventListener("click", () => sendCmd({ type: "ban_guest", connId: g.connId }));
+
+                    row.append(meta, kick, ban);
+                    return row;
+                });
+
+                guestList.replaceChildren(...rows);
+            }
+
+            function renderBans(ips, clients) {
+                const chips = [];
+                for (const ip of ips) {
+                    const chip = document.createElement("span");
+                    chip.className = "chip";
+                    chip.append(document.createTextNode("IP: " + ip + " "));
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.textContent = "×";
+                    btn.addEventListener("click", () => sendCmd({ type: "unban_ip", ip }));
+                    chip.appendChild(btn);
+                    chips.push(chip);
+                }
+                for (const cid of clients) {
+                    const chip = document.createElement("span");
+                    chip.className = "chip";
+                    chip.append(document.createTextNode("ID: " + cid.slice(0, 14) + " "));
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.textContent = "×";
+                    btn.addEventListener("click", () => sendCmd({ type: "unban_client", clientId: cid }));
+                    chip.appendChild(btn);
+                    chips.push(chip);
+                }
+                if (!chips.length) {
+                    const none = document.createElement("span");
+                    none.className = "muted";
+                    none.textContent = "None";
+                    banList.replaceChildren(none);
+                } else {
+                    banList.replaceChildren(...chips);
+                }
+            }
+
+            async function runSearch() {
+                const q = sanitizeText(searchInput.value, 180);
+                if (!q) {
+                    searchHint.textContent = "";
+                    searchResults.classList.add("hidden");
+                    searchResults.replaceChildren();
+                    return;
+                }
+                const seq = ++searchSeq;
+                searchHint.textContent = "Searching...";
+                try {
+                    const res = await fetch("/api/admin/search?q=" + encodeURIComponent(q), {
+                        credentials: "same-origin"
+                    });
+                    if (seq !== searchSeq) return;
+                    if (res.status === 401) {
+                        showLogin("Session expired.");
+                        return;
+                    }
+                    const data = await readJsonSafe(res);
+                    if (!res.ok) {
+                        searchHint.textContent = (data && data.error) || "Search failed.";
+                        return;
+                    }
+                    const results = (data && Array.isArray(data.results)) ? data.results : [];
+                    searchHint.textContent = (data && data.message) || (results.length ? "" : "No results.");
+                    if (!results.length) {
+                        searchResults.classList.add("hidden");
+                        searchResults.replaceChildren();
+                        return;
+                    }
+
+                    const items = results.map((track) => {
+                        const row = document.createElement("div");
+                        row.className = "item";
+                        row.appendChild(makeCover(track.coverUrl, true));
+
+                        const meta = document.createElement("div");
+                        meta.className = "meta";
+                        const title = document.createElement("div");
+                        title.className = "title";
+                        title.textContent = sanitizeText(track.title, 120);
+                        const sub = document.createElement("div");
+                        sub.className = "sub";
+                        sub.textContent = [
+                            sanitizeText(track.artist, 120),
+                            track.durationMs > 0 ? formatMs(track.durationMs) : ""
+                        ].filter(Boolean).join(" · ");
+                        meta.append(title, sub);
+
+                        const qBtn = document.createElement("button");
+                        qBtn.type = "button";
+                        qBtn.className = "btn sm";
+                        qBtn.textContent = "+ Queue";
+                        qBtn.addEventListener("click", async () => {
+                            qBtn.disabled = true;
+                            try {
+                                const addRes = await fetch("/api/admin/queue/add", {
+                                    method: "POST",
+                                    credentials: "same-origin",
+                                    headers: { "Content-Type": "application/json", ...CSRF_HEADERS },
+                                    body: JSON.stringify({
+                                        trackId: track.trackId,
+                                        title: track.title,
+                                        artist: track.artist,
+                                        album: track.album || null,
+                                        coverUrl: safeCoverUrl(track.coverUrl),
+                                        durationMs: track.durationMs || 0,
+                                        addedBy: "Admin"
+                                    })
+                                });
+                                const addData = await readJsonSafe(addRes);
+                                if (!addRes.ok) {
+                                    showToast((addData && addData.error) || "Queue add failed.", true);
+                                } else {
+                                    showToast("Queued \"" + sanitizeText(track.title, 120) + "\"");
+                                }
+                            } catch {
+                                showToast("Network error adding track.", true);
+                            } finally {
+                                qBtn.disabled = false;
+                            }
+                        });
+
+                        const pBtn = document.createElement("button");
+                        pBtn.type = "button";
+                        pBtn.className = "btn sm primary";
+                        pBtn.textContent = "Play now";
+                        pBtn.addEventListener("click", () => sendCmd({ type: "play_track", trackId: track.trackId }));
+
+                        row.append(meta, qBtn, pBtn);
+                        return row;
+                    });
+                    searchResults.replaceChildren(...items);
+                    searchResults.classList.remove("hidden");
+                } catch {
+                    if (seq === searchSeq) searchHint.textContent = "Network error while searching.";
+                }
+            }
+
+            // Event bindings
+            loginForm.addEventListener("submit", async (e) => {
+                e.preventDefault();
+                loginBtn.disabled = true;
+                loginError.textContent = "";
+                try {
+                    const res = await fetch("/api/admin/login", {
+                        method: "POST",
+                        credentials: "same-origin",
+                        headers: { "Content-Type": "application/json", ...CSRF_HEADERS },
+                        body: JSON.stringify({
+                            username: loginUser.value,
+                            password: loginPass.value
+                        })
+                    });
+                    const data = await readJsonSafe(res);
+                    if (!res.ok) {
+                        loginError.textContent = (data && data.error) || "Sign in failed.";
+                        return;
+                    }
+                    loginPass.value = "";
+                    showApp();
+                } catch {
+                    loginError.textContent = "Could not reach server.";
+                } finally {
+                    loginBtn.disabled = false;
+                }
+            });
+
+            logoutBtn.addEventListener("click", async () => {
+                try {
+                    await fetch("/api/admin/logout", {
+                        method: "POST",
+                        credentials: "same-origin",
+                        headers: { ...CSRF_HEADERS }
+                    });
+                } catch {
+                    // Clear view even if network drops.
+                }
+                showLogin("");
+            });
+
+            syncBtn.addEventListener("click", () => sendCmd({ type: "request_sync" }));
+            prevBtn.addEventListener("click", () => sendCmd({ type: "previous" }));
+            skipBtn.addEventListener("click", () => sendCmd({ type: "skip" }));
+            playPauseBtn.addEventListener("click", () => {
+                const isPlaying = Boolean(currentAdminState && currentAdminState.room && currentAdminState.room.nowPlaying && currentAdminState.room.nowPlaying.isPlaying);
+                sendCmd({ type: isPlaying ? "pause" : "play" });
+            });
+            shuffleBtn.addEventListener("click", () => {
+                const cur = Boolean(currentAdminState && currentAdminState.room && currentAdminState.room.playerState && currentAdminState.room.playerState.shuffle);
+                sendCmd({ type: "set_shuffle", enabled: !cur });
+            });
+            repeatBtn.addEventListener("click", () => {
+                const cur = (currentAdminState && currentAdminState.room && currentAdminState.room.playerState && currentAdminState.room.playerState.repeatMode) || "off";
+                const next = cur === "off" ? "all" : cur === "all" ? "one" : "off";
+                sendCmd({ type: "set_repeat", mode: next });
+            });
+            muteBtn.addEventListener("click", () => {
+                const cur = Boolean(currentAdminState && currentAdminState.room && currentAdminState.room.playerState && currentAdminState.room.playerState.muted);
+                sendCmd({ type: "set_muted", muted: !cur });
+            });
+
+            seekSlider.addEventListener("input", () => {
+                seekDragging = true;
+                seekCur.textContent = formatMs(Number(seekSlider.value));
+            });
+            seekSlider.addEventListener("change", () => {
+                seekDragging = false;
+                sendCmd({ type: "seek", positionMs: Number(seekSlider.value) });
+            });
+
+            volumeSlider.addEventListener("input", () => {
+                volumeDragging = true;
+                const val = Number(volumeSlider.value);
+                volumeLabel.textContent = val + "%";
+                clearTimeout(volumeTimer);
+                volumeTimer = setTimeout(() => sendCmd({ type: "set_volume", volume: val }), 90);
+            });
+            volumeSlider.addEventListener("change", () => {
+                clearTimeout(volumeTimer);
+                const val = Number(volumeSlider.value);
+                volumeDragging = false;
+                sendCmd({ type: "set_volume", volume: val });
+            });
+
+            roomToggleBtn.addEventListener("click", () => {
+                const hasRoom = Boolean(currentAdminState && currentAdminState.room && currentAdminState.room.roomCode);
+                if (hasRoom && !confirm("End the active room and disconnect all guests?")) return;
+                sendCmd({ type: hasRoom ? "end_room" : "start_room" });
+            });
+            lockBtn.addEventListener("click", () => {
+                const locked = Boolean(currentAdminState && currentAdminState.room && currentAdminState.room.locked);
+                sendCmd({ type: "set_locked", locked: !locked });
+            });
+            regenBtn.addEventListener("click", () => {
+                if (confirm("Generate a new room code and kick current guests?")) {
+                    sendCmd({ type: "regenerate_code" });
+                }
+            });
+            copyUrlBtn.addEventListener("click", async () => {
+                const url = currentAdminState && currentAdminState.room && currentAdminState.room.joinUrl;
+                if (!url) return;
+                try {
+                    await navigator.clipboard.writeText(url);
+                    showToast("Join link copied.");
+                } catch {
+                    showToast("Clipboard unavailable.", true);
+                }
+            });
+            limitsForm.addEventListener("submit", (e) => {
+                e.preventDefault();
+                sendCmd({
+                    type: "update_limits",
+                    maxQueueLen: Number(maxQueueInput.value),
+                    addCooldownSecs: Number(cooldownInput.value)
+                });
+                showToast("Limits updated.");
+            });
+            clearQueueBtn.addEventListener("click", () => {
+                if (confirm("Remove every track from the queue?")) {
+                    sendCmd({ type: "clear_queue" });
+                }
+            });
+            searchForm.addEventListener("submit", (e) => {
+                e.preventDefault();
+                runSearch();
+            });
+
+            setInterval(tickProgress, 500);
+
+            (async function boot() {
+                try {
+                    const res = await fetch("/api/admin/session", { credentials: "same-origin" });
+                    if (res.ok) {
+                        showApp();
+                    } else {
+                        showLogin("");
+                    }
+                } catch {
+                    showLogin("Server unreachable.");
+                }
+            })();
+        })();
+    </script>
+</body>
+</html>

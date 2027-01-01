@@ -92,9 +92,7 @@ impl Config {
             .filter(|s| !s.is_empty())
         {
             if entry == "*" {
-                return Err(
-                    "ALLOWED_ORIGINS must not contain wildcard '*'".to_string(),
-                );
+                return Err("ALLOWED_ORIGINS must not contain wildcard '*'".to_string());
             }
             let normalized = parse_origin(entry)
                 .map_err(|e| format!("Invalid entry in ALLOWED_ORIGINS ('{entry}'): {e}"))?;
@@ -142,31 +140,26 @@ impl Config {
             0
         };
 
-        let max_guests = env::var("MAX_GUESTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0 && v <= 1000)
-            .unwrap_or(DEFAULT_MAX_GUESTS);
+        let max_guests = parse_bounded_usize_env("MAX_GUESTS", DEFAULT_MAX_GUESTS, 1, 1000)?;
 
         let tidal_client_id = non_empty_env("TIDAL_CLIENT_ID");
         let tidal_client_secret = non_empty_env("TIDAL_CLIENT_SECRET");
-        let tidal_country_code = env::var("TIDAL_COUNTRY_CODE")
-            .map(|s| s.trim().to_uppercase())
-            .ok()
-            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
-            .unwrap_or_else(|| "FR".to_string());
+        let tidal_country_code = match non_empty_env("TIDAL_COUNTRY_CODE") {
+            Some(country)
+                if country.len() == 2 && country.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
+            {
+                country.to_ascii_uppercase()
+            }
+            Some(_) => {
+                return Err("TIDAL_COUNTRY_CODE must contain exactly two ASCII letters".to_string());
+            }
+            None => "FR".to_string(),
+        };
 
-        let max_queue_len = env::var("MAX_QUEUE_LEN")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0 && v <= 500)
-            .unwrap_or(50);
+        let max_queue_len = parse_bounded_usize_env("MAX_QUEUE_LEN", 50, 1, 500)?;
 
-        let add_cooldown_secs = env::var("ADD_COOLDOWN_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v <= MAX_ALLOWED_COOLDOWN_SECS)
-            .unwrap_or(2);
+        let add_cooldown_secs =
+            parse_bounded_u64_env("ADD_COOLDOWN_SECS", 2, 0, MAX_ALLOWED_COOLDOWN_SECS)?;
 
         Ok(Self {
             bind_addr,
@@ -199,7 +192,9 @@ impl Config {
         if self.public_origin().as_deref() == Some(normalized.as_str()) {
             return true;
         }
-        self.allowed_origins.iter().any(|allowed| allowed == &normalized)
+        self.allowed_origins
+            .iter()
+            .any(|allowed| allowed == &normalized)
     }
 }
 
@@ -223,12 +218,45 @@ fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
     }
 }
 
+fn parse_bounded_usize_env(
+    name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
+    let Some(raw) = non_empty_env(name) else {
+        return Ok(default);
+    };
+    let value = raw
+        .parse::<usize>()
+        .map_err(|_| format!("{name} must be an integer between {min} and {max}"))?;
+    if !(min..=max).contains(&value) {
+        return Err(format!("{name} must be between {min} and {max}"));
+    }
+    Ok(value)
+}
+
+fn parse_bounded_u64_env(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+    let Some(raw) = non_empty_env(name) else {
+        return Ok(default);
+    };
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| format!("{name} must be an integer between {min} and {max}"))?;
+    if !(min..=max).contains(&value) {
+        return Err(format!("{name} must be between {min} and {max}"));
+    }
+    Ok(value)
+}
+
 fn validate_token(name: &str, value: &str, allow_weak: bool) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{name} must be set and non-empty"));
     }
     if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("{name} must not contain whitespace or control characters"));
+        return Err(format!(
+            "{name} must not contain whitespace or control characters"
+        ));
     }
     if !allow_weak {
         if value.chars().count() < MIN_TOKEN_LEN {
@@ -237,9 +265,7 @@ fn validate_token(name: &str, value: &str, allow_weak: bool) -> Result<(), Strin
             ));
         }
         if is_placeholder_token(value) {
-            return Err(format!(
-                "{name} appears to be a default placeholder value"
-            ));
+            return Err(format!("{name} appears to be a default placeholder value"));
         }
         let distinct: HashSet<char> = value.chars().collect();
         if distinct.len() < MIN_TOKEN_DISTINCT_CHARS {
@@ -273,8 +299,7 @@ fn is_placeholder_token(value: &str) -> bool {
 }
 
 fn validate_public_base_url(raw: &str) -> Result<(), String> {
-    let url = Url::parse(raw)
-        .map_err(|e| format!("PUBLIC_BASE_URL is not a valid URL: {e}"))?;
+    let url = Url::parse(raw).map_err(|e| format!("PUBLIC_BASE_URL is not a valid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("PUBLIC_BASE_URL must use http:// or https://".to_string());
     }

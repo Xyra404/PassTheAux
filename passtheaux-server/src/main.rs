@@ -68,6 +68,9 @@ async fn main() {
             "TRUST_PROXY=true while binding to {bind_addr}; ensure direct external access is blocked (e.g., bind host port to 127.0.0.1 in Docker or firewall it)"
         );
     }
+    if config.tidal_client_id.is_some() ^ config.tidal_client_secret.is_some() {
+        warn!("Only one of TIDAL_CLIENT_ID / TIDAL_CLIENT_SECRET is set; catalog search remains disabled until both are set");
+    }
     if !enable_hsts && !is_loopback_bind(&bind_addr) {
         warn!(
             "PUBLIC_BASE_URL uses http:// while binding to {bind_addr}; use HTTPS in production to protect tokens and guest traffic"

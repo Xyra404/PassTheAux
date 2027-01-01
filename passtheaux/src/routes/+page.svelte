@@ -34,7 +34,8 @@
             bridgeConnected: false,
             guestCount: 0,
             nowPlaying: null,
-            queue: []
+            queue: [],
+            playerState: null
         },
         lastError: null
     });
@@ -94,12 +95,6 @@
     });
 
     const displayJoinUrl = $derived(effectiveJoinUrl.replace(/^https?:\/\//i, ""));
-
-    const progressPercent = $derived.by(() => {
-        const dur = nowPlaying?.track.durationMs ?? 0;
-        if (dur <= 0) return 0;
-        return Math.max(0, Math.min(100, (displayProgressMs / dur) * 100));
-    });
 
     const statusLabel = $derived.by(() => {
         const s = snapshot.status;
@@ -271,6 +266,26 @@
             await sendHostCommand(command);
         } catch (err) {
             uiError = String(err);
+        }
+    }
+
+    function moveQueueItem(index: number, direction: -1 | 1) {
+        const reordered = [...snapshot.room.queue];
+        const targetIndex = index + direction;
+        if (targetIndex < 0 || targetIndex >= reordered.length) return;
+        [reordered[index], reordered[targetIndex]] = [reordered[targetIndex], reordered[index]];
+        const orderedQueueItemIds = reordered
+            .map((track) => track.queueItemId)
+            .filter((id): id is string => Boolean(id));
+        if (orderedQueueItemIds.length > 0) {
+            void dispatch({ type: "reorder_queue", orderedQueueItemIds });
+        }
+    }
+
+    function seekTo(event: Event) {
+        const positionMs = Number((event.currentTarget as HTMLInputElement).value);
+        if (Number.isFinite(positionMs)) {
+            void dispatch({ type: "seek", positionMs });
         }
     }
 
@@ -659,6 +674,40 @@
                                         {#if track.queueItemId}
                                             <button
                                                 type="button"
+                                                class="q-action"
+                                                title="Play this track now"
+                                                aria-label={`Play ${track.title} now`}
+                                                disabled={!snapshot.room.bridgeConnected}
+                                                onclick={() =>
+                                                    dispatch({
+                                                        type: "play_now",
+                                                        queueItemId: track.queueItemId!
+                                                    })}
+                                            >
+                                                Play
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="q-action q-order"
+                                                title="Move up"
+                                                aria-label={`Move ${track.title} up`}
+                                                disabled={!snapshot.room.bridgeConnected || i === 0}
+                                                onclick={() => moveQueueItem(i, -1)}
+                                            >
+                                                ↑
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="q-action q-order"
+                                                title="Move down"
+                                                aria-label={`Move ${track.title} down`}
+                                                disabled={!snapshot.room.bridgeConnected || i === snapshot.room.queue.length - 1}
+                                                onclick={() => moveQueueItem(i, 1)}
+                                            >
+                                                ↓
+                                            </button>
+                                            <button
+                                                type="button"
                                                 class="q-remove"
                                                 title="Remove from queue"
                                                 aria-label={`Remove ${track.title}`}
@@ -739,8 +788,17 @@
                 <div class="transport">
                     <button
                         type="button"
+                        class="ctrl-skip ctrl-previous"
+                        onclick={() => dispatch({ type: "previous" })}
+                        aria-label="Previous track"
+                        title="Previous"
+                    >
+                        <Icons name="skip" size={18} />
+                    </button>
+                    <button
+                        type="button"
                         class="ctrl-play"
-                        onclick={() => dispatch({ type: "toggle_play" })}
+                        onclick={() => dispatch({ type: nowPlaying?.isPlaying ? "pause" : "play" })}
                         aria-label={nowPlaying?.isPlaying ? "Pause" : "Play"}
                         title={nowPlaying?.isPlaying ? "Pause" : "Play"}
                     >
@@ -759,16 +817,80 @@
 
                 <div class="progress-row">
                     <span class="time-text">{formatMs(displayProgressMs)}</span>
-                    <div class="progress-track">
-                        <div class="progress-fill" style:width={`${progressPercent}%`}></div>
-                    </div>
+                    <input
+                        class="progress-track"
+                        type="range"
+                        min="0"
+                        max={Math.max(1, nowPlaying?.track.durationMs ?? 0)}
+                        value={Math.min(displayProgressMs, nowPlaying?.track.durationMs ?? displayProgressMs)}
+                        disabled={!nowPlaying || !snapshot.room.bridgeConnected}
+                        aria-label="Seek playback"
+                        onchange={seekTo}
+                    />
                     <span class="time-text">
                         {formatMs(nowPlaying?.track.durationMs ?? 0)}
                     </span>
                 </div>
             </div>
 
-            <div class="player-right"></div>
+            <div class="player-right">
+                <button
+                    type="button"
+                    class={["player-toggle", { active: snapshot.room.playerState?.shuffle }]}
+                    disabled={!snapshot.room.bridgeConnected}
+                    title="Toggle shuffle"
+                    aria-label="Toggle shuffle"
+                    onclick={() =>
+                        dispatch({
+                            type: "set_shuffle",
+                            enabled: !(snapshot.room.playerState?.shuffle ?? false)
+                        })}
+                >
+                    Shuffle
+                </button>
+                <button
+                    type="button"
+                    class="player-toggle"
+                    disabled={!snapshot.room.bridgeConnected}
+                    title="Toggle mute"
+                    aria-label="Toggle mute"
+                    onclick={() => dispatch({ type: "toggle_mute" })}
+                >
+                    {snapshot.room.playerState?.muted ? "Unmute" : "Mute"}
+                </button>
+                <label class="volume-control">
+                    <span>Vol</span>
+                    <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        value={snapshot.room.playerState?.volume ?? 50}
+                        disabled={!snapshot.room.bridgeConnected}
+                        aria-label="Volume"
+                        onchange={(event) =>
+                            dispatch({
+                                type: "set_volume",
+                                volume: Number((event.currentTarget as HTMLInputElement).value)
+                            })}
+                    />
+                </label>
+                <select
+                    class="repeat-control"
+                    value={snapshot.room.playerState?.repeatMode ?? "off"}
+                    disabled={!snapshot.room.bridgeConnected}
+                    aria-label="Repeat mode"
+                    onchange={(event) => {
+                        const mode = (event.currentTarget as HTMLSelectElement).value;
+                        if (mode === "off" || mode === "all" || mode === "one") {
+                            dispatch({ type: "set_repeat_mode", mode });
+                        }
+                    }}
+                >
+                    <option value="off">Repeat off</option>
+                    <option value="all">Repeat all</option>
+                    <option value="one">Repeat one</option>
+                </select>
+            </div>
         </footer>
     {/if}
 
@@ -1497,6 +1619,31 @@
         flex-shrink: 0;
     }
 
+    .q-action {
+        padding: 4px 6px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.58);
+        font-size: 0.72rem;
+        flex-shrink: 0;
+    }
+
+    .q-action:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.14);
+        color: #ffffff;
+    }
+
+    .q-action:disabled {
+        opacity: 0.35;
+        cursor: not-allowed;
+    }
+
+    .q-action.q-order {
+        font-size: 0.95rem;
+        padding-inline: 5px;
+    }
+
     .q-remove {
         display: inline-grid;
         place-items: center;
@@ -1707,6 +1854,10 @@
         color: #ffffff;
     }
 
+    .ctrl-previous :global(svg) {
+        transform: rotate(180deg);
+    }
+
     .progress-row {
         display: grid;
         grid-template-columns: 38px 1fr 38px;
@@ -1725,21 +1876,86 @@
 
     .progress-track {
         width: 100%;
-        height: 4px;
+        height: 16px;
+        padding: 0;
+        appearance: none;
         border-radius: 999px;
-        background: rgba(255, 255, 255, 0.2);
-        overflow: hidden;
+        background: transparent;
+        cursor: pointer;
     }
 
-    .progress-fill {
-        height: 100%;
+    .progress-track::-webkit-slider-runnable-track {
+        height: 4px;
         border-radius: 999px;
+        background: rgba(255, 255, 255, 0.25);
+    }
+
+    .progress-track::-moz-range-track {
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.25);
+    }
+
+    .progress-track::-webkit-slider-thumb {
+        width: 12px;
+        height: 12px;
+        margin-top: -4px;
+        appearance: none;
+        border: 0;
+        border-radius: 50%;
         background: #ffffff;
-        transition: width 0.2s linear;
+    }
+
+    .progress-track::-moz-range-thumb {
+        width: 12px;
+        height: 12px;
+        border: 0;
+        border-radius: 50%;
+        background: #ffffff;
     }
 
     .player-right {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
         min-width: 0;
+    }
+
+    .player-toggle,
+    .repeat-control {
+        padding: 6px 8px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--text);
+        font-size: 0.72rem;
+        white-space: nowrap;
+    }
+
+    .player-toggle.active {
+        color: var(--accent);
+        border-color: var(--accent);
+    }
+
+    .player-toggle:disabled,
+    .repeat-control:disabled,
+    .volume-control input:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+    }
+
+    .volume-control {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        color: var(--muted);
+        font-size: 0.72rem;
+    }
+
+    .volume-control input {
+        width: 72px;
+        accent-color: var(--accent);
     }
 
     /* Modals */
@@ -1863,11 +2079,39 @@
         }
 
         .player-bar {
-            grid-template-columns: 1fr 1.4fr;
+            grid-template-columns: minmax(0, 0.8fr) minmax(250px, 1.3fr) minmax(180px, 1fr);
+            gap: 8px;
+            padding: 0 12px;
         }
 
         .player-right {
+            gap: 5px;
+        }
+    }
+
+    @media (max-width: 600px) {
+        .player-bar {
+            height: auto;
+            min-height: 82px;
+            grid-template-columns: 1fr 1fr;
+            padding: 8px 10px;
+        }
+
+        .player-left {
             display: none;
+        }
+
+        .player-center {
+            grid-column: 1;
+        }
+
+        .player-right {
+            grid-column: 2;
+            flex-wrap: wrap;
+        }
+
+        .volume-control input {
+            width: 54px;
         }
     }
 </style>

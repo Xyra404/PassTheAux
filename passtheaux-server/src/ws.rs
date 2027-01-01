@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, watch, Semaphore, SemaphorePermit};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 
@@ -217,8 +217,13 @@ pub async fn ws_handler(
 
 fn spawn_writer(
     mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
-) -> (mpsc::UnboundedSender<WsOut>, tokio::task::JoinHandle<()>) {
+) -> (
+    mpsc::UnboundedSender<WsOut>,
+    watch::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, mut rx) = mpsc::unbounded_channel::<WsOut>();
+    let (closed_tx, closed_rx) = watch::channel(false);
 
     let handle = tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(PING_INTERVAL);
@@ -238,6 +243,7 @@ fn spawn_writer(
                             let err = ServerMessage::Error { message: reason }.to_json();
                             let _ = ws_tx.send(Message::Text(err.into())).await;
                             let _ = ws_tx.send(Message::Close(None)).await;
+                            let _ = ws_tx.flush().await;
                             break;
                         }
                         None => break,
@@ -250,9 +256,20 @@ fn spawn_writer(
                 }
             }
         }
+        let _ = closed_tx.send(true);
     });
 
-    (tx, handle)
+    (tx, closed_rx, handle)
+}
+
+async fn forward_to_bridge(state: &AppState, message: ServerMessage) {
+    if !state.send_to_bridge(&message).await {
+        state
+            .send_to_hosts(&ServerMessage::Error {
+                message: "Tidal bridge is not connected.".to_string(),
+            })
+            .await;
+    }
 }
 
 async fn finish_writer(tx: mpsc::UnboundedSender<WsOut>, writer: tokio::task::JoinHandle<()>) {
@@ -263,21 +280,24 @@ async fn finish_writer(tx: mpsc::UnboundedSender<WsOut>, writer: tokio::task::Jo
 async fn handle_host(socket: WebSocket, state: Arc<AppState>) {
     let conn_id = state.next_id();
     let (ws_tx, mut ws_rx) = socket.split();
-    let (tx, writer) = spawn_writer(ws_tx);
+    let (tx, mut closed_rx, writer) = spawn_writer(ws_tx);
 
     state.register_host(conn_id, tx.clone()).await;
 
     loop {
-        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(e))) => {
-                debug!(conn_id, error = %e, "host ws receive error");
-                break;
-            }
-            Ok(None) => break,
-            Err(_) => {
-                debug!(conn_id, "host ws idle timeout");
-                break;
+        let msg = tokio::select! {
+            _ = closed_rx.changed() => break,
+            result = tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()) => match result {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(e))) => {
+                    debug!(conn_id, error = %e, "host ws receive error");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    debug!(conn_id, "host ws idle timeout");
+                    break;
+                }
             }
         };
 
@@ -306,23 +326,37 @@ async fn handle_host(socket: WebSocket, state: Arc<AppState>) {
                         state.remove_track(&queue_item_id).await;
                     }
                     HostCommand::ClearQueue => state.clear_queue().await,
-                    HostCommand::Skip => {
-                        if !state.send_to_bridge(&ServerMessage::CmdSkip).await {
-                            state
-                                .send_to_hosts(&ServerMessage::Error {
-                                    message: "Tidal bridge is not connected.".to_string(),
-                                })
-                                .await;
-                        }
-                    }
+                    HostCommand::Skip => forward_to_bridge(&state, ServerMessage::CmdSkip).await,
+                    HostCommand::Pause => forward_to_bridge(&state, ServerMessage::CmdPause).await,
+                    HostCommand::Play => forward_to_bridge(&state, ServerMessage::CmdPlay).await,
                     HostCommand::TogglePlay => {
-                        if !state.send_to_bridge(&ServerMessage::CmdTogglePlay).await {
-                            state
-                                .send_to_hosts(&ServerMessage::Error {
-                                    message: "Tidal bridge is not connected.".to_string(),
-                                })
-                                .await;
-                        }
+                        forward_to_bridge(&state, ServerMessage::CmdTogglePlay).await
+                    }
+                    HostCommand::Previous => {
+                        forward_to_bridge(&state, ServerMessage::CmdPrevious).await
+                    }
+                    HostCommand::Seek { position_ms } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSeek { position_ms }).await
+                    }
+                    HostCommand::SetVolume { volume } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetVolume { volume }).await
+                    }
+                    HostCommand::ToggleMute => {
+                        forward_to_bridge(&state, ServerMessage::CmdToggleMute).await
+                    }
+                    HostCommand::SetShuffle { enabled } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetShuffle { enabled }).await
+                    }
+                    HostCommand::SetRepeatMode { mode } => {
+                        forward_to_bridge(&state, ServerMessage::CmdSetRepeatMode { mode }).await
+                    }
+                    HostCommand::PlayNow { queue_item_id } => {
+                        state.play_now(&queue_item_id).await;
+                    }
+                    HostCommand::ReorderQueue {
+                        ordered_queue_item_ids,
+                    } => {
+                        state.reorder_queue(&ordered_queue_item_ids).await;
                     }
                     HostCommand::RequestSync => {
                         let snap = state.snapshot().await;
@@ -354,7 +388,7 @@ async fn handle_bridge(
 ) {
     let conn_id = state.next_id();
     let (ws_tx, mut ws_rx) = socket.split();
-    let (tx, writer) = spawn_writer(ws_tx);
+    let (tx, mut closed_rx, writer) = spawn_writer(ws_tx);
 
     // Phase 1: Require auth frame within deadline (ignore a few early telemetry frames).
     let mut auth_permit = Some(auth_permit);
@@ -364,21 +398,27 @@ async fn handle_bridge(
     let mut authenticated = false;
 
     loop {
-        let msg = match tokio::time::timeout_at(deadline, ws_rx.next()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(e))) => {
-                debug!(conn_id, ip = %client_ip, error = %e, "bridge pre-auth ws receive error");
-                break;
-            }
-            Ok(None) => break,
-            Err(_) => {
-                warn!(conn_id, ip = %client_ip, "bridge auth timed out");
-                let _ = tx.send(WsOut::Close("Bridge auth timed out.".to_string()));
-                break;
+        let msg = tokio::select! {
+            _ = closed_rx.changed() => break,
+            result = tokio::time::timeout_at(deadline, ws_rx.next()) => match result {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(e))) => {
+                    debug!(conn_id, ip = %client_ip, error = %e, "bridge pre-auth ws receive error");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    warn!(conn_id, ip = %client_ip, "bridge auth timed out");
+                    let _ = tx.send(WsOut::Close("Bridge auth timed out.".to_string()));
+                    break;
+                }
             }
         };
 
-        if !matches!(&msg, Message::Close(_)) {
+        if !matches!(
+            &msg,
+            Message::Close(_) | Message::Ping(_) | Message::Pong(_)
+        ) {
             preauth_frames += 1;
             if preauth_frames > MAX_PREAUTH_MESSAGES {
                 let _ = tx.send(WsOut::Close("Bridge auth required.".to_string()));
@@ -428,16 +468,19 @@ async fn handle_bridge(
 
     // Phase 2: Authenticated bridge event loop.
     loop {
-        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(e))) => {
-                debug!(conn_id, error = %e, "bridge ws receive error");
-                break;
-            }
-            Ok(None) => break,
-            Err(_) => {
-                warn!(conn_id, "bridge ws idle timeout");
-                break;
+        let msg = tokio::select! {
+            _ = closed_rx.changed() => break,
+            result = tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()) => match result {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(e))) => {
+                    debug!(conn_id, error = %e, "bridge ws receive error");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    warn!(conn_id, "bridge ws idle timeout");
+                    break;
+                }
             }
         };
 
@@ -452,6 +495,9 @@ async fn handle_bridge(
                 Ok(BridgeEvent::NowPlaying { now_playing }) => {
                     state.update_now_playing(now_playing).await;
                 }
+                Ok(BridgeEvent::PlayerState { player_state }) => {
+                    state.update_player_state(player_state).await;
+                }
                 Ok(BridgeEvent::PlaybackState {
                     is_playing,
                     progress_ms,
@@ -465,6 +511,7 @@ async fn handle_bridge(
                 Ok(BridgeEvent::Ack {
                     action,
                     queue_item_id,
+                    request_id,
                     ok,
                     error,
                 }) => {
@@ -472,6 +519,7 @@ async fn handle_bridge(
                         .handle_bridge_ack(
                             &action,
                             queue_item_id.as_deref(),
+                            request_id.as_deref(),
                             ok,
                             error.as_deref(),
                         )
@@ -498,7 +546,7 @@ async fn handle_guest(
 ) {
     let conn_id = state.next_id();
     let (ws_tx, mut ws_rx) = socket.split();
-    let (tx, writer) = spawn_writer(ws_tx);
+    let (tx, mut closed_rx, writer) = spawn_writer(ws_tx);
 
     if let Err(reason) = state
         .register_guest_with_ip(conn_id, &room_code, Some(client_ip), tx.clone())
@@ -518,16 +566,19 @@ async fn handle_guest(
     let mut last_sync_at: Option<Instant> = None;
 
     loop {
-        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(e))) => {
-                debug!(conn_id, error = %e, "guest ws receive error");
-                break;
-            }
-            Ok(None) => break,
-            Err(_) => {
-                debug!(conn_id, "guest ws idle timeout");
-                break;
+        let msg = tokio::select! {
+            _ = closed_rx.changed() => break,
+            result = tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()) => match result {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(e))) => {
+                    debug!(conn_id, error = %e, "guest ws receive error");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    debug!(conn_id, "guest ws idle timeout");
+                    break;
+                }
             }
         };
 
@@ -555,9 +606,9 @@ async fn handle_guest(
                         let _ = tx.send(WsOut::Text(ServerMessage::Pong.to_json()));
                     }
                     Ok(GuestMessage::RequestSync) => {
-                        if last_sync_at
-                            .is_some_and(|ts| now.saturating_duration_since(ts) < GUEST_SYNC_COOLDOWN)
-                        {
+                        if last_sync_at.is_some_and(|ts| {
+                            now.saturating_duration_since(ts) < GUEST_SYNC_COOLDOWN
+                        }) {
                             continue;
                         }
                         last_sync_at = Some(now);

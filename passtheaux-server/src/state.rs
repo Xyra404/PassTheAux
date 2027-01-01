@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, RwLock};
@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::protocol::{NowPlaying, RoomState, ServerMessage, Track};
+use crate::protocol::{NowPlaying, PlayerState, RoomState, ServerMessage, Track};
 use crate::tidal::TidalClient;
 
 // Excludes visually ambiguous characters (0, O, 1, I, L)
@@ -24,6 +24,23 @@ const IP_ADD_BURST_LIMIT: usize = 5;
 const IP_ADD_BURST_WINDOW: Duration = Duration::from_secs(15);
 const SEARCH_CACHE_MAX_ENTRIES: usize = 128;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_CLOCK_SKEW_MS: u64 = 10_000;
+
+fn server_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn normalize_updated_at_ms(raw: u64) -> u64 {
+    let now = server_now_ms();
+    if raw == 0 || raw.abs_diff(now) > MAX_CLOCK_SKEW_MS {
+        now
+    } else {
+        raw
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum WsOut {
@@ -46,8 +63,11 @@ pub struct RoomStore {
     pub join_url: Option<String>,
     pub locked: bool,
     pub now_playing: Option<NowPlaying>,
+    pub player_state: Option<PlayerState>,
     pub queue: Vec<Track>,
     pub pending_removals: HashMap<String, (usize, Track)>,
+    pub pending_play_now: HashMap<String, String>,
+    pub pending_reorders: HashMap<String, Vec<String>>,
     pub hosts: HashMap<u64, Tx>,
     pub bridge: Option<(u64, Tx)>,
     pub guests: HashMap<u64, GuestEntry>,
@@ -282,6 +302,7 @@ impl AppState {
             guest_count: store.guests.len() as u32,
             now_playing: store.now_playing.clone(),
             queue: store.queue.clone(),
+            player_state: store.player_state.clone(),
         }
     }
 
@@ -324,6 +345,40 @@ impl AppState {
             let idx = orig_pos.min(store.queue.len());
             store.queue.insert(idx, track);
         }
+    }
+
+    fn apply_queue_order_locked(store: &mut RoomStore, order_ids: &[String]) {
+        let mut remaining = std::mem::take(&mut store.queue);
+        let mut reordered = Vec::with_capacity(remaining.len());
+        for id in order_ids {
+            if let Some(pos) = remaining
+                .iter()
+                .position(|track| track.queue_item_id.as_deref() == Some(id.as_str()))
+            {
+                reordered.push(remaining.remove(pos));
+            }
+        }
+        reordered.extend(remaining);
+        store.queue = reordered;
+    }
+
+    fn handle_bridge_lost_locked(store: &mut RoomStore) {
+        store.bridge = None;
+        store.player_state = None;
+        Self::restore_pending_removals_locked(store);
+        store.pending_play_now.clear();
+        let pending_reorders = std::mem::take(&mut store.pending_reorders);
+        for (_, previous_order) in pending_reorders {
+            Self::apply_queue_order_locked(store, &previous_order);
+        }
+        Self::broadcast_locked(store);
+    }
+
+    fn send_error_to_hosts_locked(store: &mut RoomStore, message: String) {
+        let payload = ServerMessage::Error { message }.to_json();
+        store
+            .hosts
+            .retain(|_, tx| tx.send(WsOut::Text(payload.clone())).is_ok());
     }
 
     fn kick_all_guests_locked(store: &mut RoomStore, reason: &str) {
@@ -383,12 +438,18 @@ impl AppState {
 
     pub async fn register_bridge(&self, conn_id: u64, tx: Tx) {
         let mut store = self.store.write().await;
-        if let Some((old_id, old_tx)) = store.bridge.replace((conn_id, tx.clone())) {
-            info!(old_id, new_id = conn_id, "replacing previous bridge connection");
+        if let Some((old_id, old_tx)) = store.bridge.take() {
+            info!(
+                old_id,
+                new_id = conn_id,
+                "replacing previous bridge connection"
+            );
             let _ = old_tx.send(WsOut::Close(
                 "Replaced by a newer bridge connection.".to_string(),
             ));
+            Self::handle_bridge_lost_locked(&mut store);
         }
+        store.bridge = Some((conn_id, tx.clone()));
         let _ = tx.send(WsOut::Text(ServerMessage::AuthOk.to_json()));
         info!(conn_id, "bridge authenticated");
         Self::broadcast_locked(&mut store);
@@ -398,10 +459,8 @@ impl AppState {
         let mut store = self.store.write().await;
         let is_active = store.bridge.as_ref().is_some_and(|(id, _)| *id == conn_id);
         if is_active {
-            store.bridge = None;
-            Self::restore_pending_removals_locked(&mut store);
+            Self::handle_bridge_lost_locked(&mut store);
             info!(conn_id, "bridge disconnected");
-            Self::broadcast_locked(&mut store);
         }
     }
 
@@ -476,7 +535,11 @@ impl AppState {
     pub async fn unregister_guest(&self, conn_id: u64) {
         let mut store = self.store.write().await;
         if store.guests.remove(&conn_id).is_some() {
-            info!(conn_id, guest_count = store.guests.len(), "guest disconnected");
+            info!(
+                conn_id,
+                guest_count = store.guests.len(),
+                "guest disconnected"
+            );
             Self::broadcast_locked(&mut store);
         }
     }
@@ -497,9 +560,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|(_, tx)| tx.send(WsOut::Text(payload)).is_ok());
         if !sent && store.bridge.is_some() {
-            store.bridge = None;
-            Self::restore_pending_removals_locked(&mut store);
-            Self::broadcast_locked(&mut store);
+            Self::handle_bridge_lost_locked(&mut store);
         }
         sent
     }
@@ -524,6 +585,8 @@ impl AppState {
         store.locked = false;
         store.queue.clear();
         store.pending_removals.clear();
+        store.pending_play_now.clear();
+        store.pending_reorders.clear();
         store.last_add_by_client.clear();
         Self::kick_all_guests_locked(&mut store, "The host ended the room.");
         info!("room ended");
@@ -576,27 +639,19 @@ impl AppState {
             .is_some_and(|(_, tx)| tx.send(WsOut::Text(cmd)).is_ok());
 
         if !bridge_alive {
-            // Immediate rollback if the bridge is offline or the channel is closed
             let idx = pos.min(store.queue.len());
             store.queue.insert(idx, removed);
-            if store.bridge.is_some() {
-                store.bridge = None;
-                Self::restore_pending_removals_locked(&mut store);
-            }
-            let err_payload = ServerMessage::Error {
-                message: "Tidal bridge is offline; track was not removed from queue.".to_string(),
-            }
-            .to_json();
-            store
-                .hosts
-                .retain(|_, tx| tx.send(WsOut::Text(err_payload.clone())).is_ok());
-        } else {
-            // Hold onto the removed item until the bridge confirms with an ack
-            store
-                .pending_removals
-                .insert(queue_item_id.to_string(), (pos, removed));
+            Self::handle_bridge_lost_locked(&mut store);
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is offline; track was not removed from queue.".to_string(),
+            );
+            return;
         }
 
+        store
+            .pending_removals
+            .insert(queue_item_id.to_string(), (pos, removed));
         Self::broadcast_locked(&mut store);
     }
 
@@ -607,16 +662,18 @@ impl AppState {
         }
 
         let to_remove = std::mem::take(&mut store.queue);
-        let mut failed: Vec<Track> = Vec::new();
-        let mut bridge_dead = false;
+        let mut failed: Vec<(usize, Track)> = Vec::new();
+        let mut bridge_dead = store.bridge.is_none();
 
         for (pos, track) in to_remove.into_iter().enumerate() {
             let Some(qid) = track.queue_item_id.clone() else {
+                warn!(track_id = %track.track_id, "keeping queue item without queueItemId during clear");
+                failed.push((pos, track));
                 continue;
             };
 
             if bridge_dead {
-                failed.push(track);
+                failed.push((pos, track));
                 continue;
             }
 
@@ -635,19 +692,17 @@ impl AppState {
                 store.pending_removals.insert(qid, (pos, track));
             } else {
                 bridge_dead = true;
-                failed.push(track);
+                failed.push((pos, track));
             }
         }
 
+        failed.sort_by_key(|(pos, _)| *pos);
+        store.queue = failed.into_iter().map(|(_, track)| track).collect();
         if bridge_dead {
-            store.queue = failed;
-            if store.bridge.is_some() {
-                store.bridge = None;
-                Self::restore_pending_removals_locked(&mut store);
-            }
+            Self::handle_bridge_lost_locked(&mut store);
+        } else {
+            Self::broadcast_locked(&mut store);
         }
-
-        Self::broadcast_locked(&mut store);
     }
 
     pub async fn update_now_playing(&self, mut np: Option<NowPlaying>) {
@@ -662,6 +717,9 @@ impl AppState {
         if let (Some(current), Some(seek_revision)) = (np.as_mut(), previous_seek_revision) {
             current.seek_revision = seek_revision;
         }
+        if let Some(current) = np.as_mut() {
+            current.updated_at_ms = normalize_updated_at_ms(current.updated_at_ms);
+        }
         if let Some(ref current) = np {
             let changed_track = store
                 .now_playing
@@ -672,12 +730,18 @@ impl AppState {
                 store
                     .pending_removals
                     .retain(|_, (_, t)| t.track_id != current.track.track_id);
-                if let Some(pos) = store
-                    .queue
-                    .iter()
-                    .position(|t| t.track_id == current.track.track_id)
-                {
-                    store.queue.remove(pos);
+                let pending_play_now = store
+                    .pending_play_now
+                    .values()
+                    .any(|track_id| track_id == &current.track.track_id);
+                if !pending_play_now {
+                    if let Some(pos) = store
+                        .queue
+                        .iter()
+                        .position(|t| t.track_id == current.track.track_id)
+                    {
+                        store.queue.remove(pos);
+                    }
                 }
             }
         }
@@ -696,7 +760,7 @@ impl AppState {
         if let Some(ref mut np) = store.now_playing {
             np.is_playing = is_playing;
             np.progress_ms = progress_ms;
-            np.updated_at_ms = updated_at_ms;
+            np.updated_at_ms = normalize_updated_at_ms(updated_at_ms);
             if is_seek {
                 np.seek_revision = np.seek_revision.saturating_add(1);
             }
@@ -704,17 +768,192 @@ impl AppState {
         }
     }
 
+    pub async fn update_player_state(&self, player_state: PlayerState) {
+        let mut store = self.store.write().await;
+        if store.player_state.as_ref() != Some(&player_state) {
+            store.player_state = Some(player_state);
+            Self::broadcast_locked(&mut store);
+        }
+    }
+
+    pub async fn play_now(&self, queue_item_id: &str) {
+        let mut store = self.store.write().await;
+        let Some(track) = store
+            .queue
+            .iter()
+            .find(|track| track.queue_item_id.as_deref() == Some(queue_item_id))
+        else {
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "The selected queue item no longer exists.".to_string(),
+            );
+            return;
+        };
+        let track_id = track.track_id.clone();
+        let Some(bridge_tx) = store.bridge.as_ref().map(|(_, tx)| tx.clone()) else {
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is not connected.".to_string(),
+            );
+            return;
+        };
+        let message = ServerMessage::CmdPlayNow {
+            track_id: track_id.clone(),
+            queue_item_id: Some(queue_item_id.to_string()),
+        }
+        .to_json();
+        if bridge_tx.send(WsOut::Text(message)).is_err() {
+            Self::handle_bridge_lost_locked(&mut store);
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is not connected.".to_string(),
+            );
+            return;
+        }
+        store
+            .pending_play_now
+            .insert(queue_item_id.to_string(), track_id);
+    }
+
+    pub async fn reorder_queue(&self, ordered_queue_item_ids: &[String]) {
+        let mut store = self.store.write().await;
+        if ordered_queue_item_ids.is_empty() {
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Queue reorder requires at least one item.".to_string(),
+            );
+            return;
+        }
+        let Some(bridge_tx) = store.bridge.as_ref().map(|(_, tx)| tx.clone()) else {
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is not connected.".to_string(),
+            );
+            return;
+        };
+
+        let previous_order: Vec<String> = store
+            .queue
+            .iter()
+            .filter_map(|track| track.queue_item_id.clone())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut next_order = Vec::with_capacity(previous_order.len());
+        for id in ordered_queue_item_ids {
+            if store
+                .queue
+                .iter()
+                .any(|track| track.queue_item_id.as_deref() == Some(id.as_str()))
+                && seen.insert(id.clone())
+            {
+                next_order.push(id.clone());
+            }
+        }
+        for id in &previous_order {
+            if seen.insert(id.clone()) {
+                next_order.push(id.clone());
+            }
+        }
+        if next_order == previous_order {
+            return;
+        }
+
+        let ordered_track_ids: Vec<String> = next_order
+            .iter()
+            .filter_map(|id| {
+                store
+                    .queue
+                    .iter()
+                    .find(|track| track.queue_item_id.as_deref() == Some(id.as_str()))
+                    .map(|track| track.track_id.clone())
+            })
+            .collect();
+        let request_id = Uuid::new_v4().to_string();
+        store
+            .pending_reorders
+            .insert(request_id.clone(), previous_order.clone());
+        Self::apply_queue_order_locked(&mut store, &next_order);
+        let message = ServerMessage::CmdQueueReorder {
+            ordered_track_ids,
+            request_id: request_id.clone(),
+        }
+        .to_json();
+        if bridge_tx.send(WsOut::Text(message)).is_err() {
+            Self::apply_queue_order_locked(&mut store, &previous_order);
+            Self::handle_bridge_lost_locked(&mut store);
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                "Tidal bridge is not connected.".to_string(),
+            );
+            return;
+        }
+        Self::broadcast_locked(&mut store);
+    }
+
     pub async fn handle_bridge_ack(
         &self,
         action: &str,
         queue_item_id: Option<&str>,
+        request_id: Option<&str>,
         ok: bool,
         error: Option<&str>,
     ) {
         let mut store = self.store.write().await;
         let safe_action = sanitize_text(action, 64);
 
+        if action == "cmd_play_now" {
+            if let Some(qid) = queue_item_id {
+                let was_pending = store.pending_play_now.remove(qid).is_some();
+                if ok {
+                    if !was_pending {
+                        return;
+                    }
+                    if let Some(pos) = store
+                        .queue
+                        .iter()
+                        .position(|track| track.queue_item_id.as_deref() == Some(qid))
+                    {
+                        store.queue.drain(..=pos);
+                        Self::broadcast_locked(&mut store);
+                    }
+                    info!(action = %safe_action, queue_item_id = qid, "bridge ack ok");
+                    return;
+                }
+            } else if ok {
+                warn!(action = %safe_action, "play-now ack is missing queueItemId");
+                return;
+            }
+        }
+
+        if action == "cmd_queue_reorder" {
+            let previous_order = request_id.and_then(|id| store.pending_reorders.remove(id));
+            let rolled_back = previous_order.is_some();
+            if ok {
+                if let Some(request_id) = request_id {
+                    info!(action = %safe_action, request_id, "bridge ack ok");
+                } else {
+                    warn!(action = %safe_action, "queue-reorder ack is missing requestId");
+                }
+                return;
+            }
+            if let Some(previous_order) = previous_order {
+                Self::apply_queue_order_locked(&mut store, &previous_order);
+            } else if request_id.is_none() {
+                warn!(action = %safe_action, "queue-reorder ack is missing requestId");
+            }
+            let err_msg = sanitize_text(error.unwrap_or("Bridge action failed"), 256);
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                format!("Tidal bridge error ({safe_action}): {err_msg}"),
+            );
+            if rolled_back {
+                Self::broadcast_locked(&mut store);
+            }
+            return;
+        }
+
         if action == "cmd_queue_remove" {
+            let mut restored = false;
             if let Some(qid) = queue_item_id {
                 if let Some((orig_pos, track)) = store.pending_removals.remove(qid) {
                     if ok {
@@ -723,6 +962,7 @@ impl AppState {
                     }
                     let idx = orig_pos.min(store.queue.len());
                     store.queue.insert(idx, track);
+                    restored = true;
                 } else if ok {
                     info!(action = %safe_action, queue_item_id = qid, "bridge ack ok");
                     return;
@@ -739,14 +979,13 @@ impl AppState {
                 error = %err_msg,
                 "bridge ack failed; restored track"
             );
-            let err_payload = ServerMessage::Error {
-                message: format!("Tidal bridge error ({safe_action}): {err_msg}"),
+            Self::send_error_to_hosts_locked(
+                &mut store,
+                format!("Tidal bridge error ({safe_action}): {err_msg}"),
+            );
+            if restored {
+                Self::broadcast_locked(&mut store);
             }
-            .to_json();
-            store
-                .hosts
-                .retain(|_, tx| tx.send(WsOut::Text(err_payload.clone())).is_ok());
-            Self::broadcast_locked(&mut store);
             return;
         }
 
@@ -762,19 +1001,23 @@ impl AppState {
             "bridge ack failed"
         );
 
+        let mut queue_changed = false;
         if action == "queue_add" || action == "cmd_queue_add" {
             if let Some(qid) = queue_item_id {
-                store.queue.retain(|t| t.queue_item_id.as_deref() != Some(qid));
+                let previous_len = store.queue.len();
+                store
+                    .queue
+                    .retain(|t| t.queue_item_id.as_deref() != Some(qid));
+                queue_changed = store.queue.len() != previous_len;
             }
         }
-        let err_payload = ServerMessage::Error {
-            message: format!("Tidal bridge error ({safe_action}): {err_msg}"),
+        Self::send_error_to_hosts_locked(
+            &mut store,
+            format!("Tidal bridge error ({safe_action}): {err_msg}"),
+        );
+        if queue_changed {
+            Self::broadcast_locked(&mut store);
         }
-        .to_json();
-        store
-            .hosts
-            .retain(|_, tx| tx.send(WsOut::Text(err_payload.clone())).is_ok());
-        Self::broadcast_locked(&mut store);
     }
 
     pub async fn enqueue_track_with_ip(
@@ -870,9 +1113,7 @@ impl AppState {
             .is_some_and(|(_, tx)| tx.send(WsOut::Text(cmd)).is_ok());
 
         if !bridge_ok {
-            store.bridge = None;
-            Self::restore_pending_removals_locked(&mut store);
-            Self::broadcast_locked(&mut store);
+            Self::handle_bridge_lost_locked(&mut store);
             return Err(EnqueueError::BridgeOffline);
         }
 
@@ -925,5 +1166,184 @@ impl AppState {
         store.queue.push(track.clone());
         Self::broadcast_locked(&mut store);
         Ok(track)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_updated_at_ms, server_now_ms, AppState, RoomStore, Track, Tx, WsOut};
+    use crate::config::Config;
+    use crate::tidal::TidalClient;
+    use tokio::sync::mpsc;
+
+    fn track(track_id: &str, queue_item_id: &str) -> Track {
+        Track {
+            track_id: track_id.to_string(),
+            title: track_id.to_string(),
+            artist: "artist".to_string(),
+            album: None,
+            cover_url: None,
+            duration_ms: 0,
+            added_by: None,
+            queue_item_id: Some(queue_item_id.to_string()),
+        }
+    }
+
+    fn state() -> AppState {
+        let config = Config {
+            bind_addr: "127.0.0.1:8787".to_string(),
+            public_base_url: "http://localhost:8787".to_string(),
+            host_token: "host".to_string(),
+            bridge_token: "bridge".to_string(),
+            allowed_origins: Vec::new(),
+            trust_proxy: false,
+            trusted_proxy_header: None,
+            trusted_proxy_hops: 0,
+            max_guests: 100,
+            tidal_client_id: None,
+            tidal_client_secret: None,
+            tidal_country_code: "FR".to_string(),
+            max_queue_len: 50,
+            add_cooldown_secs: 2,
+        };
+        AppState::new(config, TidalClient::new(None, None, "FR".to_string()))
+    }
+
+    fn connected_bridge() -> (Tx, mpsc::UnboundedReceiver<WsOut>) {
+        mpsc::unbounded_channel()
+    }
+
+    #[test]
+    fn normalizes_zero_and_out_of_range_timestamps() {
+        let before = server_now_ms();
+        let normalized_zero = normalize_updated_at_ms(0);
+        let normalized_skewed = normalize_updated_at_ms(before + 60_000);
+        let after = server_now_ms();
+
+        assert!((before..=after).contains(&normalized_zero));
+        assert!((before..=after).contains(&normalized_skewed));
+        assert_eq!(normalize_updated_at_ms(before + 500), before + 500);
+    }
+
+    #[test]
+    fn queue_order_keeps_items_added_after_the_requested_order() {
+        let mut store = RoomStore::default();
+        store.queue = vec![track("a", "qa"), track("b", "qb"), track("c", "qc")];
+
+        AppState::apply_queue_order_locked(&mut store, &["qb".to_string(), "qa".to_string()]);
+
+        let ids: Vec<_> = store
+            .queue
+            .iter()
+            .map(|track| track.queue_item_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, ["qb", "qa", "qc"]);
+    }
+
+    #[tokio::test]
+    async fn play_now_waits_for_success_ack_before_draining_queue() {
+        let state = state();
+        let (bridge_tx, mut bridge_rx) = connected_bridge();
+        {
+            let mut store = state.store.write().await;
+            store.bridge = Some((1, bridge_tx));
+            store.queue = vec![track("a", "qa"), track("b", "qb"), track("c", "qc")];
+        }
+
+        state.play_now("qb").await;
+        assert!(matches!(
+            bridge_rx.try_recv(),
+            Ok(WsOut::Text(text)) if text.contains("\"type\":\"cmd_play_now\"")
+                && text.contains("\"queueItemId\":\"qb\"")
+        ));
+        assert_eq!(
+            state
+                .store
+                .read()
+                .await
+                .queue
+                .iter()
+                .map(|track| track.track_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        state
+            .handle_bridge_ack("cmd_play_now", Some("qb"), None, true, None)
+            .await;
+        let store = state.store.read().await;
+        assert_eq!(
+            store
+                .queue
+                .iter()
+                .map(|track| track.track_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c"]
+        );
+        assert!(store.pending_play_now.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reorder_ack_rolls_back_or_confirms_optimistic_order() {
+        let state = state();
+        let (bridge_tx, mut bridge_rx) = connected_bridge();
+        {
+            let mut store = state.store.write().await;
+            store.bridge = Some((1, bridge_tx));
+            store.queue = vec![track("a", "qa"), track("b", "qb"), track("c", "qc")];
+        }
+
+        let requested = vec!["qc".to_string(), "qa".to_string()];
+        state.reorder_queue(&requested).await;
+        let request_id = match bridge_rx.try_recv().unwrap() {
+            WsOut::Text(text) => {
+                let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+                message["requestId"].as_str().unwrap().to_string()
+            }
+            WsOut::Close(_) => panic!("unexpected bridge close"),
+        };
+        state
+            .handle_bridge_ack(
+                "cmd_queue_reorder",
+                None,
+                Some(&request_id),
+                false,
+                Some("rejected"),
+            )
+            .await;
+        assert_eq!(
+            state
+                .store
+                .read()
+                .await
+                .queue
+                .iter()
+                .map(|track| track.track_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        state.reorder_queue(&requested).await;
+        let request_id = match bridge_rx.try_recv().unwrap() {
+            WsOut::Text(text) => {
+                let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+                message["requestId"].as_str().unwrap().to_string()
+            }
+            WsOut::Close(_) => panic!("unexpected bridge close"),
+        };
+        state
+            .handle_bridge_ack("cmd_queue_reorder", None, Some(&request_id), true, None)
+            .await;
+        assert_eq!(
+            state
+                .store
+                .read()
+                .await
+                .queue
+                .iter()
+                .map(|track| track.track_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
     }
 }
