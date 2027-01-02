@@ -568,7 +568,7 @@
 
                 <form class="form" onsubmit={handleSaveAndConnect}>
                     <label>
-                        <span>Server URL</span>
+                        <span>Server WebSocket URL (wss://)</span>
                         <input
                             type="url"
                             placeholder="wss://aux.yourdomain.com/ws?role=host"
