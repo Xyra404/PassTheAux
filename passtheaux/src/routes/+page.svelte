@@ -51,6 +51,8 @@
     let isFullscreen = $state(false);
     let qrDataUrl = $state("");
     let displayProgressMs = $state(0);
+    let isSeeking = $state(false);
+    let seekPreviewMs = $state(0);
     let uiError = $state<string | null>(null);
     let busy = $state(false);
     let draggedQueueItemId = $state<string | null>(null);
@@ -167,6 +169,13 @@
     const playbackProgressMs = $derived(nowPlaying?.progressMs ?? 0);
     const playbackUpdatedAtMs = $derived(nowPlaying?.updatedAtMs ?? 0);
     const playbackDurationMs = $derived(nowPlaying?.track.durationMs ?? 0);
+    const playbackSeekRevision = $derived(nowPlaying?.seekRevision ?? 0);
+    const activeProgressMs = $derived(isSeeking ? seekPreviewMs : displayProgressMs);
+    const progressPercent = $derived.by(() => {
+        const dur = playbackDurationMs;
+        if (dur <= 0) return 0;
+        return Math.max(0, Math.min(100, (activeProgressMs / dur) * 100));
+    });
 
     $effect(() => {
         const trackId = playbackTrackId;
@@ -174,6 +183,7 @@
         const anchorProgress = playbackProgressMs;
         const updatedAtMs = playbackUpdatedAtMs;
         const duration = playbackDurationMs;
+        void playbackSeekRevision;
 
         if (!trackId) {
             displayProgressMs = 0;
@@ -364,9 +374,19 @@
         queueDropAfter = false;
     }
 
-    function seekTo(event: Event) {
+    function handleSeekInput(event: Event) {
         const positionMs = Number((event.currentTarget as HTMLInputElement).value);
         if (Number.isFinite(positionMs)) {
+            isSeeking = true;
+            seekPreviewMs = positionMs;
+        }
+    }
+
+    function seekTo(event: Event) {
+        const positionMs = Number((event.currentTarget as HTMLInputElement).value);
+        isSeeking = false;
+        if (Number.isFinite(positionMs)) {
+            displayProgressMs = positionMs;
             void dispatch({ type: "seek", positionMs });
         }
     }
@@ -902,15 +922,17 @@
                 </div>
 
                 <div class="progress-row">
-                    <span class="time-text">{formatMs(displayProgressMs)}</span>
+                    <span class="time-text">{formatMs(activeProgressMs)}</span>
                     <input
                         class="progress-track"
                         type="range"
                         min="0"
-                        max={Math.max(1, nowPlaying?.track.durationMs ?? 0)}
-                        value={Math.min(displayProgressMs, nowPlaying?.track.durationMs ?? displayProgressMs)}
+                        max={Math.max(1, playbackDurationMs)}
+                        value={Math.min(activeProgressMs, playbackDurationMs || activeProgressMs)}
+                        style:--progress={`${progressPercent}%`}
                         disabled={!nowPlaying || !snapshot.room.bridgeConnected}
                         aria-label="Seek playback"
+                        oninput={handleSeekInput}
                         onchange={seekTo}
                     />
                     <span class="time-text">
@@ -1994,13 +2016,25 @@
     .progress-track::-webkit-slider-runnable-track {
         height: 4px;
         border-radius: 999px;
-        background: rgba(255, 255, 255, 0.25);
+        background: linear-gradient(
+            to right,
+            var(--accent) 0%,
+            var(--accent) var(--progress, 0%),
+            rgba(255, 255, 255, 0.25) var(--progress, 0%),
+            rgba(255, 255, 255, 0.25) 100%
+        );
     }
 
     .progress-track::-moz-range-track {
         height: 4px;
         border-radius: 999px;
-        background: rgba(255, 255, 255, 0.25);
+        background: linear-gradient(
+            to right,
+            var(--accent) 0%,
+            var(--accent) var(--progress, 0%),
+            rgba(255, 255, 255, 0.25) var(--progress, 0%),
+            rgba(255, 255, 255, 0.25) 100%
+        );
     }
 
     .progress-track::-webkit-slider-thumb {
