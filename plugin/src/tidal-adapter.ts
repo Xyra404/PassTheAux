@@ -1063,7 +1063,9 @@ export class TidalAdapter {
         const updatePlayQueue = getFn(PlayState, "updatePlayQueue");
 
         if (!elements || !updatePlayQueue) {
-            throw new Error("PlayState.updatePlayQueue() or playQueue.elements not available in this runtime.");
+            throw new Error(
+                `Queue API missing: elements=${Boolean(elements)}, updatePlayQueue=${Boolean(updatePlayQueue)}`
+            );
         }
 
         const wantedIds = orderedTrackIds
@@ -1071,7 +1073,7 @@ export class TidalAdapter {
             .filter((id): id is string => typeof id === "string")
             .map((id) => id.trim())
             .filter((id) => TRACK_ID_RE.test(id));
-        if (wantedIds.length === 0) {
+        if (wantedIds.length < 2) {
             return false;
         }
 
@@ -1081,10 +1083,11 @@ export class TidalAdapter {
         }
 
         // Capture only as many upcoming occurrences per trackId as requested so extra manual duplicates stay put
+        const startIdx = Math.max(0, currentIndex + 1);
         const matchedSlots: number[] = [];
         const matchedById = new Map<string, unknown[]>();
 
-        for (let i = currentIndex + 1; i < elements.length; i += 1) {
+        for (let i = startIdx; i < elements.length; i += 1) {
             const id = extractElementTrackId(elements[i]);
             if (!id) continue;
             const remaining = remainingCounts.get(id) ?? 0;
@@ -1097,15 +1100,22 @@ export class TidalAdapter {
             matchedById.set(id, bucket);
         }
 
-        if (matchedSlots.length !== wantedIds.length) {
-            return false;
+        if (matchedSlots.length < 2) {
+            const upcoming = elements
+                .slice(startIdx, startIdx + 6)
+                .map((el) => extractElementTrackId(el) ?? Object.keys(asRecord(el)).slice(0, 4).join("+"));
+            throw new Error(
+                `Match ${matchedSlots.length}/${wantedIds.length} (ci=${currentIndex}, len=${elements.length}, up=[${upcoming.join(",")}])`
+            );
         }
 
         const reordered: unknown[] = [];
+        const reorderedIds: string[] = [];
         for (const id of wantedIds) {
             const next = matchedById.get(id)?.shift();
             if (next !== undefined) {
                 reordered.push(next);
+                reorderedIds.push(id);
             }
         }
 
@@ -1118,7 +1128,7 @@ export class TidalAdapter {
 
         const reorderedWasApplied = (queueElements: unknown[] | null): boolean =>
             queueElements !== null &&
-            wantedIds.every(
+            reorderedIds.every(
                 (id, index) => extractElementTrackId(queueElements[matchedSlots[index]]) === id
             );
 
@@ -1129,13 +1139,12 @@ export class TidalAdapter {
                 for (let index = 0; index < reordered.length; index += 1) {
                     const targetIndex = matchedSlots[index];
                     const fromIndex = simulatedElements.indexOf(reordered[index]);
-                    if (fromIndex === -1) continue;
-                    if (fromIndex !== targetIndex) {
-                        await moveTrack({ fromIndex, toIndex: targetIndex });
-                        const [moved] = simulatedElements.splice(fromIndex, 1);
-                        simulatedElements.splice(targetIndex, 0, moved);
-                    }
+                    if (fromIndex === -1 || fromIndex === targetIndex) continue;
+                    await moveTrack({ fromIndex, toIndex: targetIndex });
+                    const [moved] = simulatedElements.splice(fromIndex, 1);
+                    simulatedElements.splice(targetIndex, 0, moved);
                 }
+                await new Promise((r) => setTimeout(r, 50));
                 if (reorderedWasApplied(this.readPlayQueue().elements)) {
                     return true;
                 }
@@ -1149,10 +1158,12 @@ export class TidalAdapter {
         }
 
         await updatePlayQueue({ elements: nextElements });
-        const wasApplied = reorderedWasApplied(this.readPlayQueue().elements);
-        if (!wasApplied) {
-            console.warn("[PassTheAux Bridge] Tidal did not apply the requested queue order.");
+        await new Promise((r) => setTimeout(r, 50));
+        if (!reorderedWasApplied(this.readPlayQueue().elements)) {
+            throw new Error(
+                `Tidalfast ignored reorder (moveTrack=${Boolean(moveTrack)}, ci=${currentIndex}, len=${elements.length})`
+            );
         }
-        return wasApplied;
+        return true;
     }
 }
