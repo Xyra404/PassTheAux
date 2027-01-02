@@ -1,1 +1,0 @@
-Make tauri app and server detect songs already added to the queue before starting the room (residual queue left in tidal)
