@@ -17,7 +17,7 @@ export interface TidalAdapterCallbacks {
 
 // Set to true if your local luna.d.ts expects 0..1 volume values instead of 0..100
 const VOLUME_IS_NORMALIZED = false;
-const SEEK_DRIFT_THRESHOLD_MS = 1200;
+const SEEK_DRIFT_THRESHOLD_MS = 500;
 const WATCHER_INTERVAL_MS = 1000;
 const SEEK_SETTLE_DELAY_MS = 40;
 const SEEK_CONFIRM_TOLERANCE_MS = 500;
@@ -309,6 +309,7 @@ export class TidalAdapter {
 
         MediaItem.onMediaTransition(unloads, async (item: unknown) => {
             const seq = ++this.transitionSeq;
+            const transitionStartedAt = Date.now();
             this.isTransitioning = true;
             this.driftCandidate = null;
             this.isPlaying = this.isCurrentlyPlaying();
@@ -317,13 +318,26 @@ export class TidalAdapter {
                 if (this.disposed || seq !== this.transitionSeq) return;
 
                 const now = Date.now();
+                this.isPlaying = this.isCurrentlyPlaying();
                 this.currentTrack = track;
-                this.progressMs = 0;
-                this.lastEmitProgressMs = 0;
+                const freshMs = this.readFreshProgressMs();
+                const initialProgressMs =
+                    freshMs !== null && freshMs > 0
+                        ? this.clampProgressMs(freshMs)
+                        : this.isPlaying
+                          ? this.clampProgressMs(Math.min(now - transitionStartedAt, 3000))
+                          : 0;
+                this.progressMs = initialProgressMs;
+                this.lastEmitProgressMs = initialProgressMs;
                 this.lastEmitAtMs = now;
                 this.callbacks?.onNowPlaying(
                     track
-                        ? { track, progressMs: 0, isPlaying: this.isPlaying, updatedAtMs: now }
+                        ? {
+                              track,
+                              progressMs: initialProgressMs,
+                              isPlaying: this.isPlaying,
+                              updatedAtMs: now
+                          }
                         : null
                 );
             } catch (err) {
